@@ -2,6 +2,8 @@ package space.linuxct.nothing.icongen
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -43,6 +45,7 @@ class MainActivity : AppCompatActivity() {
     private var builtApk: File? = null
     private var activityResumed = false
     private var resumingInstall = false
+    private var refreshingIcons = false
     private val setupPrefs by lazy { getSharedPreferences("permission_setup", MODE_PRIVATE) }
 
     companion object {
@@ -78,6 +81,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val removeOldPack = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        // Only a verified removal advances to normal permission/installation recovery in onResume.
+        IconPackInstaller.restoreState(this)
+    }
+
     private val notificationSettingsLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { refreshPermissionStatus() }
@@ -111,8 +119,13 @@ class MainActivity : AppCompatActivity() {
 
         renderAutomation()
         btnGenerate.setOnClickListener {
-            val phase = BuildCoordinator.state.phase
-            requestOperation(if (phase == BuildCoordinator.Phase.WAITING_CONFIRMATION || phase == BuildCoordinator.Phase.WAITING_PERMISSION) ACTION_INSTALL else ACTION_GENERATE)
+            when (BuildCoordinator.state.phase) {
+                BuildCoordinator.Phase.WAITING_CONFIRMATION, BuildCoordinator.Phase.WAITING_PERMISSION ->
+                    requestOperation(ACTION_INSTALL)
+                else -> if (ThemeRefreshController.isPackInstalled(this) && !IconPackSelector.isSelected(this)) {
+                    selectInLauncherSettings()
+                } else requestOperation(ACTION_GENERATE)
+            }
         }
         btnStopGeneration.setOnClickListener {
             setupPrefs.edit().remove(KEY_ACTION).remove(KEY_AWAITING).putBoolean(KEY_FLOW_ACTIVE, false).apply()
@@ -126,7 +139,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderAutomation() {
         automationCard.removeAllViews()
-        ui.toggle(automationCard, "App updates", "Rebuild after apps are installed or updated", getSharedPreferences(PackageChangeReceiver.PREFS, MODE_PRIVATE).getBoolean(PackageChangeReceiver.KEY_ENABLED, true), first = true) { checked ->
+        ui.toggle(automationCard, "App updates", "Update the pack when icons or launcher entries change", getSharedPreferences(PackageChangeReceiver.PREFS, MODE_PRIVATE).getBoolean(PackageChangeReceiver.KEY_ENABLED, true), first = true) { checked ->
             getSharedPreferences(PackageChangeReceiver.PREFS, MODE_PRIVATE).edit().putBoolean(PackageChangeReceiver.KEY_ENABLED, checked).apply()
             if (checked) requestOperation("auto_update") else {
                 if (setupPrefs.getString(KEY_ACTION, null) == "auto_update") setupPrefs.edit().remove(KEY_ACTION).apply()
@@ -221,11 +234,28 @@ class MainActivity : AppCompatActivity() {
 
     private fun showMoreOptions() {
         ui.dialog(this, "Icon pack") { content, dialog ->
-            ui.add(content, ui.row("Choose in launcher", "Open Nothing Launcher’s icon pack picker") { dialog.dismiss(); selectInLauncherSettings() })
-            if (builtApk?.exists() == true && !BuildCoordinator.state.isRunning && BuildCoordinator.state.phase != BuildCoordinator.Phase.QUEUED) {
+            val installed = ThemeRefreshController.isPackInstalled(this)
+            val chosen = installed && IconPackSelector.isSelected(this)
+            val idle = !BuildCoordinator.state.isRunning && BuildCoordinator.state.phase != BuildCoordinator.Phase.QUEUED &&
+                !IconPackInstaller.hasPendingOperation(this)
+            if (chosen && idle && !refreshingIcons) {
+                ui.add(content, ui.row("Refresh icons", "Reload the selected pack without rebuilding it") {
+                    dialog.dismiss()
+                    refreshIcons()
+                })
+            }
+            if (installed && !chosen && idle) {
+                ui.add(content, ui.row("Rebuild icon pack", "Keep your current launcher selection") {
+                    dialog.dismiss()
+                    requestOperation(ACTION_GENERATE)
+                })
+            } else {
+                ui.add(content, ui.row("Choose in launcher", "Open Nothing Launcher’s icon pack picker") { dialog.dismiss(); selectInLauncherSettings() })
+            }
+            if (builtApk?.isFile == true && idle) {
                 ui.add(content, ui.row("Reinstall icon pack", "Install the last generated pack") { dialog.dismiss(); requestOperation(ACTION_INSTALL) })
             }
-            ui.add(content, ui.row("Build details", "Status and diagnostic information") { dialog.dismiss(); showBuildDetails() })
+            ui.add(content, ui.row("Build details", "View status and copy icon refresh diagnostics") { dialog.dismiss(); showBuildDetails() })
             ui.add(content, ui.row("IconGen updates", "Check for updates or view installation progress") {
                 dialog.dismiss()
                 openIconGenUpdateStatus()
@@ -442,6 +472,36 @@ class MainActivity : AppCompatActivity() {
         openIconGenUpdateStatus()
     }
 
+    private fun refreshIcons() {
+        if (refreshingIcons) return
+        if (!ThemeRefreshController.canWriteSettings(this)) {
+            showSettingsAccessInstructions()
+            return
+        }
+        refreshingIcons = true
+        renderBuildState(BuildCoordinator.state)
+        val app = applicationContext
+        Thread {
+            val success = try {
+                IconPackSelector.shared.apply(app, manual = true)
+            } finally {
+                IconPackSelectionJobService.schedule(app)
+            }
+            onUi {
+                refreshingIcons = false
+                if (activityResumed) {
+                    renderBuildState(BuildCoordinator.state)
+                    val message = when {
+                        success -> "Icons refreshed"
+                        !IconPackSelector.isSelected(this) -> "Choose IconGen in Nothing Launcher first"
+                        else -> "Couldn’t refresh icons. Check Settings access in Setup."
+                    }
+                    Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+    }
+
     private fun showBuildDetails() {
         ui.dialog(this, "Build details") { content, dialog ->
             val state = BuildCoordinator.state
@@ -451,7 +511,15 @@ class MainActivity : AppCompatActivity() {
                 details.takeIf { it.isNotBlank() }?.let { append("\n\n").append(it) }
             }
             ui.add(content, ui.text(description, 13f).apply { setTextIsSelectable(true) })
-            ui.add(content, ui.button("Done") { dialog.dismiss() }, 20)
+            val report = IconRefreshDiagnostics.report(this)
+            ui.add(content, ui.text("Icon refresh", 16f), 20)
+            ui.add(content, ui.text(report, 13f, muted = true).apply { setTextIsSelectable(true) }, 8)
+            ui.add(content, ui.button("Copy diagnostics", primary = true) {
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(
+                    ClipData.newPlainText("IconGen icon refresh", report)
+                )
+            }, 20)
+            ui.add(content, ui.button("Done") { dialog.dismiss() }, 8)
         }
     }
 
@@ -620,6 +688,10 @@ class MainActivity : AppCompatActivity() {
         if (BuildCoordinator.state.phase == BuildCoordinator.Phase.STOPPED &&
             action != ACTION_GENERATE && action != ACTION_INSTALL
         ) return
+        if (IconPackInstaller.needsReplacement(this)) {
+            if (action == ACTION_INSTALL) showPackReplacement()
+            return
+        }
         if (action == ACTION_INSTALL &&
             BuildCoordinator.state.phase == BuildCoordinator.Phase.WAITING_CONFIRMATION
         ) {
@@ -675,34 +747,63 @@ class MainActivity : AppCompatActivity() {
         }
         val pending = state.phase == BuildCoordinator.Phase.WAITING_CONFIRMATION || state.phase == BuildCoordinator.Phase.WAITING_PERMISSION
         val working = state.isRunning || state.phase == BuildCoordinator.Phase.QUEUED
-        val installed = packInstalled()
-        btnGenerate.text = when (state.phase) {
-            BuildCoordinator.Phase.WAITING_CONFIRMATION -> "Approve installation"
-            BuildCoordinator.Phase.WAITING_PERMISSION -> "Finish installation"
-            else -> if (installed || builtApk?.exists() == true) "Update icon pack" else "Create icon pack"
+        val installed = ThemeRefreshController.isPackInstalled(this)
+        val choose = installed && !working && !pending && !IconPackSelector.isSelected(this)
+        val replace = pending && IconPackInstaller.needsReplacement(this)
+        btnGenerate.text = when {
+            replace -> "Replace old icon pack"
+            state.phase == BuildCoordinator.Phase.WAITING_CONFIRMATION -> "Approve installation"
+            state.phase == BuildCoordinator.Phase.WAITING_PERMISSION -> "Finish installation"
+            choose -> "Choose in launcher"
+            installed || builtApk?.exists() == true -> "Update icon pack"
+            else -> "Create icon pack"
         }
-        btnGenerate.isEnabled = !working
+        btnGenerate.isEnabled = !working && !refreshingIcons
         workControls.visibility = if (working || pending) View.VISIBLE else View.GONE
         progress.visibility = if (working) View.VISIBLE else View.INVISIBLE
         btnStopGeneration.visibility = if (working || pending) View.VISIBLE else View.INVISIBLE
         progress.isIndeterminate = state.phase == BuildCoordinator.Phase.QUEUED || state.percent <= 0
         progress.progress = state.percent.coerceIn(0, 100)
-        tvStatus.text = when (state.phase) {
-            BuildCoordinator.Phase.IDLE -> if (installed) "Your icon pack is ready" else "Ready to create"
-            BuildCoordinator.Phase.STOPPED -> state.message.ifBlank { "Generation stopped" }
-            BuildCoordinator.Phase.FAILED -> "Couldn’t update the pack. See Build details."
-            BuildCoordinator.Phase.WAITING_PERMISSION -> "Allow installation to finish your pack"
-            BuildCoordinator.Phase.WAITING_CONFIRMATION -> "Your pack is ready for approval"
+        tvStatus.text = when {
+            replace -> state.message
+            state.phase == BuildCoordinator.Phase.FAILED -> "Couldn’t update the pack. See Build details."
+            state.phase == BuildCoordinator.Phase.WAITING_PERMISSION -> "Allow installation to finish your pack"
+            state.phase == BuildCoordinator.Phase.WAITING_CONFIRMATION -> "Your pack is ready for approval"
+            refreshingIcons && !working -> "Refreshing icons…"
+            choose -> "IconGen is installed but not selected"
+            state.phase == BuildCoordinator.Phase.IDLE -> if (installed) "Your icon pack is ready" else "Ready to create"
+            state.phase == BuildCoordinator.Phase.STOPPED -> state.message.ifBlank { "Generation stopped" }
             else -> state.message.ifBlank { if (working) "Updating your icon pack…" else "Your icon pack is ready" }
         }
         if (pending) refreshPermissionStatus()
     }
 
-    private fun packInstalled(): Boolean = try {
-        packageManager.getPackageInfo("com.nothing.icongen.pack", 0)
-        true
-    } catch (_: PackageManager.NameNotFoundException) {
-        false
+    private fun showPackReplacement() {
+        ui.dialog(this, "Replace old icon pack?") { content, dialog ->
+            ui.add(content, ui.text("The old pack has a different signing key, so Android can’t update it in place."))
+            ui.add(content, ui.text("Android will ask you to uninstall only IconGen Translucent Icons. IconGen and your settings stay on this phone. After removal, approve the new pack and select it in Nothing Launcher.", 14f), 12)
+            ui.add(content, ui.button("Uninstall old pack", primary = true) {
+                dialog.dismiss()
+                Thread {
+                    val intent = IconPackInstaller.replacementIntent(applicationContext)
+                    onUi {
+                        if (!activityResumed || !IconPackInstaller.needsReplacement(this)) return@onUi
+                        if (intent == null) {
+                            IconPackInstaller.restoreState(this)
+                            tvStatus.text = "The pack changed. Cancel and generate it again."
+                        } else try {
+                            removeOldPack.launch(intent)
+                        } catch (_: ActivityNotFoundException) {
+                            tvStatus.text = "Uninstall IconGen Translucent Icons from Settings → Apps, then return here."
+                        }
+                    }
+                }.start()
+            }, 20)
+            ui.add(content, ui.button("Keep old pack") {
+                dialog.dismiss()
+                if (IconPackInstaller.needsReplacement(this)) BuildCoordinator.stopAll(this)
+            }, 8)
+        }
     }
 
     private fun installIconPack() {

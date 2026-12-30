@@ -34,6 +34,8 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.cert.Certificate
+import java.security.interfaces.RSAPrivateKey
+import java.security.interfaces.RSAPublicKey
 import java.util.Date
 import java.util.Timer
 import java.util.TimerTask
@@ -152,7 +154,7 @@ internal class WirelessAdbClient(private val context: Context) {
 
     /** Verify a fresh ADB authorization without restoring any Android Settings permissions. */
     fun authorize(endpoint: WirelessAdbEndpoint) = run(endpoint, requireAdbTls = true) { port ->
-        check(context.packageName == PACKAGE) { "Unexpected application package; authorization was not checked." }
+        check(context.packageName == PACKAGE || context.packageName == WirelessPeer.INSTALLER)
         val connection = connect(port)
         try {
             checkCancelled()
@@ -163,8 +165,34 @@ internal class WirelessAdbClient(private val context: Context) {
         }
     }
 
+    /** Installer can request only these two independent grants, for a freshly checked IconGen. */
+    fun grantInstalled(
+        endpoint: WirelessAdbEndpoint,
+        secure: Boolean,
+        system: Boolean,
+        verifyTarget: () -> Unit,
+    ) = run(endpoint, requireAdbTls = true) { port ->
+        check(context.packageName == WirelessPeer.INSTALLER && WirelessAdbAccess.hasIdentity(context))
+        require(secure || system)
+        val connection = connect(port)
+        try {
+            if (secure) {
+                verifyTarget()
+                execute(connection, "pm grant --user current $PACKAGE android.permission.WRITE_SECURE_SETTINGS")
+            }
+            if (system) {
+                verifyTarget()
+                execute(connection, "appops set --user current $PACKAGE WRITE_SETTINGS allow")
+            }
+            checkCancelled()
+        } finally {
+            relay?.close()
+            connection.close()
+        }
+    }
+
     /**
-     * The uploaded APK has already been authenticated by the updater. This transport never accepts
+     * The uploaded APK has already been authenticated by the updater or Installer. This transport never accepts
      * a caller-supplied shell command, remote filename, or package installer argument.
      */
     fun install(endpoint: WirelessAdbEndpoint, apk: File, beforeCommit: () -> Unit) {
@@ -178,7 +206,7 @@ internal class WirelessAdbClient(private val context: Context) {
         }, 180_000)
         try {
             run(endpoint, requireAdbTls = true) { port ->
-                check(context.packageName == PACKAGE) { "Unexpected application package; update was not installed." }
+                check(context.packageName == PACKAGE || context.packageName == WirelessPeer.INSTALLER)
                 check(WirelessAdbAccess.hasIdentity(context)) {
                     "Pair this app in Wireless debugging before installing updates."
                 }
@@ -335,7 +363,7 @@ internal class WirelessAdbClient(private val context: Context) {
     }
 
     companion object {
-        private const val PACKAGE = "space.linuxct.nothing.icongen"
+        private const val PACKAGE = WirelessPeer.GENERATOR
         private val EXIT_MARKER = Regex("(?:^|\\n)ICONGEN_EXIT=(\\d+)\\r?\\n")
     }
 }
@@ -583,14 +611,44 @@ private class LocalAdbRelay(endpoint: WirelessAdbEndpoint, private val requireAd
     }
 }
 
-private data class AdbIdentity(val privateKey: PrivateKey, val certificate: Certificate) {
+internal class AdbIdentity private constructor(val privateKey: PrivateKey, val certificate: Certificate) {
     companion object {
         private val lock = Any()
+        const val MAX_BYTES = 32 * 1024
+        private const val PASSWORD = "IconGen wireless ADB"
+
+        /** Never overwrite a generator key, including one created during the IPC round trip. */
+        fun adoptIfAbsent(context: Context, bytes: ByteArray): Boolean = synchronized(lock) {
+            val file = AtomicFile(WirelessAdbAccess.identityFile(context))
+            if (file.baseFile.exists()) return false
+            require(bytes.size in 1..MAX_BYTES)
+            val password = PASSWORD.toCharArray()
+            try {
+                val store = KeyStore.getInstance("PKCS12")
+                store.load(ByteArrayInputStream(bytes), password)
+                val privateKey = store.getKey("adb", password) as RSAPrivateKey
+                val publicKey = store.getCertificate("adb").publicKey as RSAPublicKey
+                require(store.size() == 1 && publicKey.modulus == privateKey.modulus &&
+                    publicKey.modulus.bitLength() == 2048)
+                val output = file.startWrite()
+                try {
+                    output.write(bytes)
+                    file.finishWrite(output)
+                } catch (error: Throwable) {
+                    file.failWrite(output)
+                    throw error
+                }
+                check(file.baseFile.length() == bytes.size.toLong())
+                true
+            } finally {
+                password.fill('\u0000')
+            }
+        }
 
         fun load(context: Context): AdbIdentity = synchronized(lock) {
             // The app-private, no-backup directory provides confidentiality; this password is only PKCS12 framing.
-            val password = "IconGen wireless ADB".toCharArray()
-            val file = AtomicFile(File(context.noBackupFilesDir, "wireless-adb-identity.p12"))
+            val password = PASSWORD.toCharArray()
+            val file = AtomicFile(WirelessAdbAccess.identityFile(context))
             val store = KeyStore.getInstance("PKCS12")
             try {
                 if (file.baseFile.exists()) {

@@ -23,7 +23,7 @@ class WirelessSetupService : Service() {
         const val PREFS = "wireless_setup"
         private const val KEY_STATUS = "status"
         private const val KEY_RUNNING = "running"
-        private const val CHANNEL = "wireless_setup_v1"
+        const val CHANNEL = "wireless_setup_v1"
         private const val NOTIFICATION_ID = 1025
         private const val ACTION_START = "space.linuxct.nothing.icongen.wireless.START"
         private const val ACTION_REPLY = "space.linuxct.nothing.icongen.wireless.REPLY"
@@ -141,7 +141,7 @@ class WirelessSetupService : Service() {
         }
         when (intent?.action) {
             ACTION_START -> if (!started) {
-                pairOnly = intent.getBooleanExtra(EXTRA_PAIR_ONLY, false)
+                pairOnly = packageName == WirelessPeer.INSTALLER || intent.getBooleanExtra(EXTRA_PAIR_ONLY, false)
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(EXTRA_PAIR_ONLY, pairOnly).apply()
                 started = true
                 handler.postDelayed(sessionTimeout, SESSION_TIMEOUT_MS)
@@ -280,8 +280,8 @@ class WirelessSetupService : Service() {
 
     private fun describeFailure(error: Throwable): String {
         val cause = generateSequence(error) { it.cause }.take(8).last()
-        val detail = cause.message.orEmpty().replace(Regex("\\b[0-9]{6}\\b"), "[redacted]").take(240)
-        return "${cause.javaClass.simpleName}: $detail"
+        // Never include library messages in persisted status or notifications.
+        return cause.javaClass.simpleName
     }
 
     private fun complete(
@@ -312,17 +312,16 @@ class WirelessSetupService : Service() {
             if (connectEndpoint != null) completeConnection() else render()
         } else if (current.kind == Work.AUTHORIZE) {
             finish(
-                "Wireless ADB authorization confirmed for IconGen updates. Settings permissions were not changed. Return to IconGen and retry the update with Wireless debugging enabled.",
-                "Wireless update pairing complete", IconPackBuildService.ResultKind.SUCCESS,
+                WirelessSetupFeedback.authorized,
+                "Wireless pairing complete", success = true,
             )
         } else {
             // A successful socket exchange is insufficient: both actual Android grants must agree.
             val actual = WirelessGrantStatus.read(this)
             if (grants?.complete == true && actual.complete) {
-                BackgroundMonitorService.sync(this, refresh = true)
                 finish(
                     "Wireless setup complete.\n${actual.describe()}\nThis IconGen identity is paired for updates. Keep Wireless debugging on while updating; turn it off when not using the updater. Settings grants remain separate from installation access.",
-                    "Wireless setup complete", IconPackBuildService.ResultKind.SUCCESS,
+                    "Wireless setup complete", success = true,
                 )
             } else {
                 paired = false
@@ -385,6 +384,7 @@ class WirelessSetupService : Service() {
             .setPriority(Notification.PRIORITY_LOW)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
+            .setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
             .setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_SECRET)
             .setDefaults(0)
@@ -429,13 +429,13 @@ class WirelessSetupService : Service() {
     private fun finish(
         message: String,
         resultTitle: String? = null,
-        resultKind: IconPackBuildService.ResultKind = IconPackBuildService.ResultKind.ERROR,
+        success: Boolean = false,
     ) {
         if (finished) return
         finished = true
         release()
         record(message, false)
-        if (resultTitle != null) IconPackBuildService.postResult(this, resultTitle, message, resultKind)
+        if (resultTitle != null) WirelessSetupFeedback.post(this, resultTitle, message, success, pairOnly)
         stopSelf()
     }
 

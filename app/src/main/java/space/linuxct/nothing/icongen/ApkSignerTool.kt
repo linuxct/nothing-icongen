@@ -1,6 +1,8 @@
 package space.linuxct.nothing.icongen
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.util.Log
 import com.android.apksig.ApkSigner
 import org.bouncycastle.asn1.x500.X500Name
@@ -33,6 +35,22 @@ object ApkSignerTool {
     private const val KEY_ALGORITHM = "RSA"
     private const val KEY_SIZE = 2048
     private const val VALIDITY_YEARS = 30L
+
+    /** A missing local identity is not evidence that the installed pack belongs to us. */
+    internal fun matchesInstalled(context: Context): Boolean {
+        val file = File(context.filesDir, KEYSTORE)
+        if (!file.isFile) return false
+        val signer = installedSigner(context) ?: return false
+        val cert = readKeyStore(file).getCertificate(ALIAS) ?: return false
+        return signer.toByteArray().contentEquals(cert.encoded)
+    }
+
+    internal fun installedSigner(context: Context): Signature? = try {
+        context.packageManager.getPackageInfo(PackageChangeReceiver.PACK_PACKAGE,
+            PackageManager.GET_SIGNING_CERTIFICATES).signingInfo?.apkContentsSigners?.singleOrNull()
+    } catch (_: PackageManager.NameNotFoundException) {
+        null
+    }
 
     /** Returns [apk] signed in place; the unsigned input is replaced. */
     fun signApk(context: Context, apk: File): File {
@@ -76,12 +94,12 @@ object ApkSignerTool {
         return apk
     }
 
+    private fun readKeyStore(file: File) = KeyStore.getInstance(KEYSTORE_TYPE).apply {
+        file.inputStream().use { load(it, PASSWORD.toCharArray()) }
+    }
+
     private fun loadOrCreateKeyStore(file: File): KeyStore {
-        if (file.exists()) {
-            return KeyStore.getInstance(KEYSTORE_TYPE).apply {
-                file.inputStream().use { load(it, PASSWORD.toCharArray()) }
-            }
-        }
+        if (file.exists()) return readKeyStore(file)
 
         Log.d(TAG, "Generating signing key at ${file.absolutePath}")
         val keyPair = KeyPairGenerator.getInstance(KEY_ALGORITHM).apply {
@@ -115,9 +133,7 @@ object ApkSignerTool {
 
         file.parentFile?.mkdirs()
         FileOutputStream(file).use { keyStore.store(it, PASSWORD.toCharArray()) }
-        return KeyStore.getInstance(KEYSTORE_TYPE).apply {
-            file.inputStream().use { load(it, PASSWORD.toCharArray()) }
-        }
+        return readKeyStore(file)
     }
 
     private const val KEYSTORE_TYPE = "PKCS12"

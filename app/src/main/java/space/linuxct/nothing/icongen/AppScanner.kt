@@ -29,7 +29,11 @@ object AppScanner {
         internal fun releaseIcon() { loadedIcon = null }
     }
 
-    internal data class Inventory(val apps: List<AppIcon>, val completeProfiles: Set<Long>)
+    internal data class Inventory(
+        val apps: List<AppIcon>,
+        val completeProfiles: Set<Long>,
+        val isComplete: Boolean,
+    )
 
     fun scanInstalledApps(context: Context): List<AppIcon> = inventory(context).apps
 
@@ -44,7 +48,9 @@ object AppScanner {
         val result = ArrayList<AppIcon>()
         val seen = HashSet<String>()
         val complete = HashSet<Long>()
-        for (user in launcherApps.profiles) {
+        val profiles = launcherApps.profiles
+        var allSources = Process.myUserHandle() in profiles
+        for (user in profiles) {
             val serial = users.getSerialNumberForUser(user)
             if (serial < 0) continue
             val activities = try {
@@ -60,7 +66,12 @@ object AppScanner {
                 val component = activity.componentName.flattenToString()
                 if (!seen.add(component)) continue
                 val identity = identities["$serial:$pkg"]
-                    ?: PackageChangeMonitor.identity(context, user, pkg) ?: continue
+                    ?: PackageChangeMonitor.identity(context, user, pkg)
+                if (identity == null) {
+                    allSources = false
+                    complete.remove(serial)
+                    continue
+                }
                 result.add(AppIcon(component, activity.label.toString(), user, serial, pkg, identity,
                     appContext, activity, density))
             }
@@ -75,6 +86,6 @@ object AppScanner {
             context.getString(R.string.icon_pack_name), user, users.getSerialNumberForUser(user),
             context.packageName, ownIdentity, appContext, null, density,
         ))
-        return Inventory(result, complete)
+        return Inventory(result, complete, allSources && complete.size == profiles.size)
     }
 }

@@ -40,7 +40,17 @@ object IconPackBuildService {
 
     enum class ResultKind { SUCCESS, ERROR, ACTION_REQUIRED }
 
-    fun build(context: Context, cancellation: BuildCoordinator.Cancellation): File {
+    internal sealed interface Outcome {
+        data class Compiled(val apk: File) : Outcome
+        data class Unchanged(val installedVersion: Long, val refresh: Boolean) : Outcome
+    }
+
+    internal fun build(
+        context: Context,
+        cancellation: BuildCoordinator.Cancellation,
+        automatic: Boolean,
+        sourceSnapshot: Map<String, String>,
+    ): Outcome {
         Log.d(TAG, "Build started")
         ensureChannels(context)
         context.getSystemService(NotificationManager::class.java).apply {
@@ -54,29 +64,32 @@ object IconPackBuildService {
         val observer: (BuildCoordinator.State) -> Unit = { state ->
             updateProgress(context, state)
         }
-        BuildCoordinator.addListener(observer)
-        deleteStaleBuildFolders(context)
-        val outputRoot = context.getExternalFilesDir(null) ?: context.filesDir
-        val outputDir = File(outputRoot, "$BUILD_DIR_PREFIX${System.currentTimeMillis()}")
+        // Keep the index and its referenced files private, on the same filesystem as the PNG cache.
+        val outputDir = File(context.filesDir, "$BUILD_DIR_PREFIX${System.currentTimeMillis()}")
         try {
+            BuildCoordinator.addListener(observer)
+            deleteStaleBuildFolders(context)
             val renderFailures = ArrayList<Pair<String, Exception>>()
-            val resources = try {
+            val installed = try {
                 IconGeneratorEngine.generate(
                     context = context.applicationContext,
                     outputDir = outputDir,
-                    maxApps = 2000,
+                    automatic = automatic,
+                    sourceSnapshot = sourceSnapshot,
                     cancellation = cancellation,
                     renderFailures = renderFailures,
                 )
             } finally {
                 // Also when every app failed and generation threw: these are what the author needs to triage.
-                postRenderErrors(context, renderFailures)
+                if (renderFailures.isNotEmpty()) cancellation.commit { postRenderErrors(context, renderFailures) }
             }
+            cancellation.checkpoint()
+            if (installed != null) return installed
             cancellation.update {
                 it.copy(phase = BuildCoordinator.Phase.COMPILING, message = "Compiling APK", percent = 80)
             }
             cancellation.checkpoint()
-            return IconPackAssembler.compileApk(context.applicationContext, resources, cancellation)
+            return Outcome.Compiled(IconPackAssembler.compileApk(context.applicationContext, outputDir, cancellation))
         } finally {
             outputDir.deleteRecursively()
             BuildCoordinator.removeListener(observer)
@@ -89,7 +102,7 @@ object IconPackBuildService {
      * Builds are serialized on one worker, so call this only from that worker: any folder found is stale.
      */
     fun deleteStaleBuildFolders(context: Context) {
-        // Older builds fell back to filesDir when external storage was missing, so sweep both roots.
+        // Older builds also staged resources on external storage.
         listOfNotNull(context.getExternalFilesDir(null), context.filesDir).forEach { root ->
             root.listFiles { file ->
                 file.name.startsWith(BUILD_DIR_PREFIX) || file.name.startsWith(".$BUILD_DIR_PREFIX")

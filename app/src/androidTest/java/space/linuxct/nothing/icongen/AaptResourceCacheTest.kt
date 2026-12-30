@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.android.apksig.ApkVerifier
 import java.io.File
+import java.util.zip.ZipFile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -16,6 +17,51 @@ import org.junit.runner.RunWith
 /** Uses the shipped executable and consumes its native outputs through Android's resource loader. */
 @RunWith(AndroidJUnit4::class)
 class AaptResourceCacheTest {
+    @Test fun signedIndexSurvivesLinkAndOlderPacksRequireRealMappingsAndBothPngVariants() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "pack_delta_${System.nanoTime()}").apply { check(mkdirs()) }
+        val published = File(context.filesDir, "iconpack.apk")
+        val previous = if (published.isFile) File(root, "previous.apk").also { published.copyTo(it) } else null
+        val token = BuildCoordinator.cancellation(context)
+        try {
+            val light = File(root, "light.png").also { png(it, Color.RED) }
+            val dark = File(root, "dark.png").also { png(it, Color.BLUE) }
+            val entry = IconPackAssembler.PackEntry("example/example.Main", "Main", light, dark)
+            val resources = IconPackAssembler.prepareResources(context, File(root, "resources"), listOf(entry),
+                ThemeColors.resolve(context), token)
+            val index = File(resources, PackContents.INDEX)
+            ZipFile(IconPackAssembler.compileApk(context, resources, token)).use { apk ->
+                assertEquals(index.readText(), apk.getInputStream(requireNotNull(apk.getEntry(PackContents.INDEX)))
+                    .bufferedReader().use { it.readText() })
+            }
+            assertTrue(index.delete())
+            val archive = File(root, "legacy.apk")
+            IconPackAssembler.compileApk(context, resources, token).copyTo(archive)
+            val info = requireNotNull(context.packageManager.getPackageArchiveInfo(archive.path, PackageManager.GET_ACTIVITIES))
+            requireNotNull(info.applicationInfo).apply { sourceDir = archive.path; publicSourceDir = archive.path }
+            val filter = File(resources, "res/xml/appfilter.xml").readText()
+            fun candidate(appfilter: String = filter) = PackContents(
+                File(resources, "AndroidManifest.xml").readText(), appfilter,
+                File(resources, "res/values/appfilter.xml").readText(), File(resources, "res/xml/splits.xml").readText(),
+                resources.walkTopDown().filter { it.extension == "png" }.map {
+                    PackContents.Image(it.relativeTo(resources).invariantSeparatorsPath, it, AaptResourceCache.digest(it))
+                }.toList(),
+            )
+            ZipFile(archive).use { apk ->
+                assertTrue(InstalledPack.matchesLegacy(context, info, apk, candidate(), token))
+                assertTrue(!InstalledPack.matchesLegacy(context, info, apk,
+                    candidate(filter.replace("example.Main", "example.MAIN")), token))
+                png(File(resources, "res/drawable-night/${IconPackAssembler.packDrawableName(entry.componentName)}.png"),
+                    Color.GREEN)
+                assertTrue(!InstalledPack.matchesLegacy(context, info, apk, candidate(), token))
+            }
+        } finally {
+            try {
+                if (previous != null) previous.copyTo(published, overwrite = true) else published.delete()
+            } finally { root.deleteRecursively() }
+        }
+    }
+
     @Test fun nativeFlatsReuseInvalidateRepairAndExcludeDeletedResourcesFromSignedApk() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         App.instance.ensureTools()

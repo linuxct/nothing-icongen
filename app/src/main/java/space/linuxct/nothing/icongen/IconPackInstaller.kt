@@ -5,6 +5,9 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import java.io.File
@@ -25,6 +28,8 @@ object IconPackInstaller {
     private const val SNAPSHOT = "build_fingerprint"
     private const val REAPPLY_VERSION = "reapply_version"
     private const val REAPPLY_REQUEST = "reapply_request"
+    private const val PREPARE_LAUNCHER = "prepare_launcher"
+    private const val REPLACE = "replace"
     private const val PERMISSION = "permission"
     private const val INSTALLING = "installing"
     private const val CONFIRMING = "confirming"
@@ -41,11 +46,29 @@ object IconPackInstaller {
     internal fun pendingReapplyVersion(context: Context): Long? =
         prefs(context).getLong(REAPPLY_VERSION, -1).takeIf { it >= 0 }
 
-    internal data class ReapplyRequest(val version: Long, val request: Long)
+    internal data class ReapplyRequest(val version: Long, val request: Long, val prepareLauncher: Boolean = true)
+
+    internal fun needsLauncherPreparation(context: Context): Boolean =
+        prefs(context).getBoolean(PREPARE_LAUNCHER, true)
+
+    /** An updated app can lose its themed bitmap even when its launcher mapping is identical. */
+    @Synchronized
+    internal fun refreshUnchanged(context: Context, version: Long, refresh: Boolean): Boolean {
+        if (version < 0 || installedVersion(context) != version) return false
+        if (!refresh || !IconPackSelector.isSelected(context)) return true
+        val prefs = prefs(context)
+        // Never downgrade outstanding post-install work to a bitmap-only refresh.
+        val prepare = pendingReapplyVersion(context) == version && needsLauncherPreparation(context)
+        check(prefs.edit().putLong(REAPPLY_VERSION, version)
+            .putLong(REAPPLY_REQUEST, prefs.getLong(REAPPLY_REQUEST, 0) + 1)
+            .putBoolean(PREPARE_LAUNCHER, prepare).commit()) { "Could not persist icon refresh" }
+        IconPackSelectionJobService.scheduleConfirmedInstall(context)
+        return true
+    }
 
     @Synchronized
     internal fun pendingReapply(context: Context): ReapplyRequest? = pendingReapplyVersion(context)?.let {
-        ReapplyRequest(it, prefs(context).getLong(REAPPLY_REQUEST, 0))
+        ReapplyRequest(it, prefs(context).getLong(REAPPLY_REQUEST, 0), needsLauncherPreparation(context))
     }
 
     internal fun canReapplyInstalledPack(context: Context): Boolean =
@@ -62,7 +85,30 @@ object IconPackInstaller {
 
     @Synchronized
     fun hasPendingOperation(context: Context): Boolean =
-        prefs(context).getString(STAGE, null) in setOf(PERMISSION, INSTALLING, CONFIRMING)
+        prefs(context).getString(STAGE, null) in setOf(PERMISSION, REPLACE, INSTALLING, CONFIRMING)
+
+    internal fun needsReplacement(context: Context): Boolean = prefs(context).getString(STAGE, null) == REPLACE
+
+    /** Only two known, different signers justify offering a destructive action. */
+    private fun incompatible(context: Context, archive: PackageInfo): Boolean {
+        if (archive.packageName != PackageChangeReceiver.PACK_PACKAGE) return false
+        val signer = archive.signingInfo?.apkContentsSigners?.singleOrNull() ?: return false
+        val installed = ApkSignerTool.installedSigner(context) ?: return false
+        return signer != installed && archive.signingInfo?.signingCertificateHistory?.contains(installed) != true
+    }
+
+    /** Re-check the saved APK and installed identity after consent, before opening Android’s UI. */
+    @Synchronized
+    internal fun replacementIntent(context: Context): Intent? {
+        if (!needsReplacement(context) || BuildCoordinator.isStopped(context)) return null
+        val file = File(context.filesDir, "pending_iconpack.apk")
+        if (!file.isFile || file.absolutePath != prefs(context).getString(APK, null)) return null
+        val archive = context.packageManager.getPackageArchiveInfo(file.absolutePath,
+            PackageManager.GET_SIGNING_CERTIFICATES) ?: return null
+        if (!incompatible(context, archive)) return null
+        return Intent(Intent.ACTION_DELETE, Uri.fromParts("package", PackageChangeReceiver.PACK_PACKAGE, null))
+            .putExtra(Intent.EXTRA_RETURN_RESULT, true)
+    }
 
     /** A new build invalidates the previous operation's terminal result, including after failure. */
     @Synchronized
@@ -72,8 +118,9 @@ object IconPackInstaller {
         val prefs = prefs(context)
         val reapplyVersion = prefs.getLong(REAPPLY_VERSION, -1)
         val reapplyRequest = prefs.getLong(REAPPLY_REQUEST, 0)
+        val prepare = needsLauncherPreparation(context)
         prefs.edit().clear().apply {
-            if (reapplyVersion >= 0) putLong(REAPPLY_VERSION, reapplyVersion)
+            if (reapplyVersion >= 0) putLong(REAPPLY_VERSION, reapplyVersion).putBoolean(PREPARE_LAUNCHER, prepare)
             putLong(REAPPLY_REQUEST, reapplyRequest)
         }.commit()
         return true
@@ -132,19 +179,31 @@ object IconPackInstaller {
                 }
             }
         }
-        @Suppress("DEPRECATION")
-        val archive = context.packageManager.getPackageArchiveInfo(savedApk.absolutePath, 0)
+        val previous = installedVersion(context)
+        val archive = context.packageManager.getPackageArchiveInfo(savedApk.absolutePath,
+            if (previous >= 0) PackageManager.GET_SIGNING_CERTIFICATES else 0)
             ?: error("Generated APK cannot be inspected")
         check(archive.packageName == PackageChangeReceiver.PACK_PACKAGE) { "Unexpected generated package ${archive.packageName}" }
+        val replace = previous >= 0 && incompatible(context, archive)
+        val message = if (replace) "The installed icon pack was signed by a different copy of IconGen."
+            else "Allow this app to install icon packs, then resume installation"
         cancellation.checkpoint()
-        prefs.edit().putString(APK, savedApk.absolutePath)
+        check(prefs.edit().putString(APK, savedApk.absolutePath)
             .putLong(EXPECTED_VERSION, archive.longVersionCode)
-            .putLong(PREVIOUS_VERSION, installedVersion(context))
+            .putLong(PREVIOUS_VERSION, previous)
             .putLong(BUILD_REQUEST, buildRequest).putString(SNAPSHOT, fingerprint)
             .putInt(SESSION, -1).remove(CONFIRMATION)
-            .putString(STAGE, PERMISSION)
-            .putString(STATUS, "Allow this app to install icon packs, then resume installation").commit()
+            .putString(STAGE, if (replace) REPLACE else PERMISSION)
+            .putString(STATUS, message).commit()) { "Could not save pending pack" }
         if (buildRequest >= 0) BuildCoordinator.completeRequest(context, buildRequest)
+        if (replace) {
+            publish(context, cancellation)
+            cancellation.commit {
+                IconPackBuildService.postResult(context, "Replace old icon pack",
+                    "Open IconGen to replace the old pack with the new one.", IconPackBuildService.ResultKind.ACTION_REQUIRED)
+            }
+            return
+        }
         if (!InstallAccess.canInstall(context)) {
             publish(context, cancellation)
             cancellation.commit {
@@ -236,6 +295,18 @@ object IconPackInstaller {
         }
         val buildRequest = prefs.getLong(BUILD_REQUEST, -1)
         if (buildRequest >= 0) BuildCoordinator.completeRequest(context, buildRequest)
+        if (stage == REPLACE) {
+            if (prefs.getString(APK, null)?.let(::File)?.isFile != true) {
+                finish(context, false, "Saved pack is missing. Generate the icon pack again.")
+                return
+            }
+            // RESULT_OK alone does not establish that the package is gone. Also covers
+            // removal in Settings or process death while Android was showing its prompt.
+            if (installedVersion(context) != prefs.getLong(PREVIOUS_VERSION, -1)) {
+                prefs.edit().putString(STAGE, PERMISSION)
+                    .putString(STATUS, "Finish installing the new icon pack").commit()
+            }
+        }
         if (stage == INSTALLING || stage == CONFIRMING) {
             val sessionId = prefs.getInt(SESSION, -1)
             val session = context.packageManager.packageInstaller.getSessionInfo(sessionId)
@@ -290,7 +361,7 @@ object IconPackInstaller {
             stage in setOf(SUCCESS, FAILED)) return
         val message = prefs.getString(STATUS, "") ?: ""
         val phase = when (stage) {
-            PERMISSION -> BuildCoordinator.Phase.WAITING_PERMISSION
+            PERMISSION, REPLACE -> BuildCoordinator.Phase.WAITING_PERMISSION
             INSTALLING -> BuildCoordinator.Phase.INSTALLING
             CONFIRMING -> BuildCoordinator.Phase.WAITING_CONFIRMATION
             SUCCESS -> BuildCoordinator.Phase.DONE
@@ -329,6 +400,7 @@ object IconPackInstaller {
             .putString(STATUS, resultMessage).remove(CONFIRMATION).apply {
                 if (verified) {
                     putLong(REAPPLY_VERSION, expected)
+                    putBoolean(PREPARE_LAUNCHER, true)
                     putLong(REAPPLY_REQUEST, prefs.getLong(REAPPLY_REQUEST, 0) + 1)
                 }
             }.commit()) { "Could not persist installation result" }

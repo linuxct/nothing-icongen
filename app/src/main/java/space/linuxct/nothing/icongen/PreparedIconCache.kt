@@ -23,6 +23,7 @@ internal class PreparedIconCache(
     val lightPalette = ThemeColors.resolve(context, false)
     val darkPalette = ThemeColors.resolve(context, true)
     private val store = PreparedIconStore(root)
+    val checksums: Map<File, String> get() = store.checksums
     private val environment = store.key(listOf("renderer-encoder-v1", Build.FINGERPRINT, configuration.toString(),
         ownIdentity.orEmpty(), launcherIdentity.orEmpty()).joinToString("\n"))
     private val protected = HashSet<File>()
@@ -109,6 +110,8 @@ internal class PreparedIconCache(
 internal class PreparedIconStore(private val root: File, private val maxBytes: Long = 128L * 1024 * 1024) {
     private val digest = MessageDigest.getInstance("SHA-256")
     private val buffer = ByteArray(8192)
+    // Scoped to this preparation pass, never reused as proof that a later cache read is valid.
+    val checksums = HashMap<File, String>()
 
     fun group(profile: Long, component: String): String = "${profile}_${key(component)}"
     fun key(value: String): String = hex(digest.apply { reset() }.digest(value.toByteArray(Charsets.UTF_8)))
@@ -117,13 +120,16 @@ internal class PreparedIconStore(private val root: File, private val maxBytes: L
         val directory = directory(group, key)
         val image = File(directory, "image.png")
         val checksum = File(directory, "sha256")
-        val valid = try {
-            image.isFile && checksum.isFile && image.length() > 0 && checksum.readText() == hash(image)
-        } catch (_: IOException) { false }
-        if (!valid) {
+        val verified = try {
+            if (image.isFile && checksum.isFile && image.length() > 0) {
+                checksum.readText().takeIf { it == hash(image) }
+            } else null
+        } catch (_: IOException) { null }
+        if (verified == null) {
             directory.deleteRecursively()
             return null
         }
+        checksums[image] = verified
         val now = System.currentTimeMillis()
         if (now - directory.lastModified() >= 60_000) directory.setLastModified(now)
         return image
@@ -143,7 +149,8 @@ internal class PreparedIconStore(private val root: File, private val maxBytes: L
             write(file)
             cancellation.checkpoint()
             if (!file.isFile || file.length() == 0L) throw IOException("Icon cache producer wrote no PNG")
-            File(pending, "sha256").writeText(if (reusable) hash(file) else "transient")
+            val checksum = hash(file)
+            File(pending, "sha256").writeText(if (reusable) checksum else "transient")
             cancellation.commit {
                 validate()
                 if (target.exists()) {
@@ -151,6 +158,7 @@ internal class PreparedIconStore(private val root: File, private val maxBytes: L
                     if (target.exists() && !target.deleteRecursively()) throw IOException("Could not repair icon cache")
                 }
                 if (!pending.renameTo(target)) throw IOException("Could not publish cached icon")
+                checksums[File(target, "image.png")] = checksum
             }
             return File(target, "image.png")
         } finally { pending.deleteRecursively() }

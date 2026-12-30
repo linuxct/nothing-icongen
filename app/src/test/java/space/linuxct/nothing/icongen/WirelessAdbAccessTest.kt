@@ -82,6 +82,34 @@ class WirelessAdbAccessTest {
         }
     }
 
+    @Test fun pairingImportRejectsBrokenStoresAndNeverReplacesAnExistingKey() {
+        val file = WirelessAdbAccess.identityFile(context)
+        val original = file.takeIf { it.exists() }?.readBytes()
+        try {
+            file.delete()
+            for (invalid in listOf(byteArrayOf(), byteArrayOf(1, 2, 3), ByteArray(AdbIdentity.MAX_BYTES + 1))) {
+                assertThrows(Exception::class.java) { AdbIdentity.adoptIfAbsent(context, invalid) }
+                assertFalse(file.exists())
+            }
+
+            val first = AdbIdentity.load(context)
+            val sent = file.readBytes()
+            assertTrue(file.delete())
+            assertTrue(AdbIdentity.adoptIfAbsent(context, sent))
+            sent.fill(0)
+            assertArrayEquals(first.certificate.encoded, AdbIdentity.load(context).certificate.encoded)
+            val adopted = file.readBytes()
+
+            assertTrue(file.delete())
+            val existing = AdbIdentity.load(context)
+            assertFalse(AdbIdentity.adoptIfAbsent(context, adopted))
+            assertArrayEquals(existing.certificate.encoded, AdbIdentity.load(context).certificate.encoded)
+            assertFalse(first.certificate == existing.certificate)
+        } finally {
+            if (original == null) file.delete() else file.writeBytes(original)
+        }
+    }
+
     @Test fun cancellingAnUpdateClientDoesNotCancelAnIndependentGrantClient() {
         val update = WirelessAdbClient(context)
         val grant = WirelessAdbClient(context)

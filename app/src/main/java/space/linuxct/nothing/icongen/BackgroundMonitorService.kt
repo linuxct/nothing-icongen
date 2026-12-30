@@ -154,10 +154,11 @@ class BackgroundMonitorService : Service() {
 
     private fun checkNightMode(config: Configuration) {
         val current = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        if (current != lastNightMode) {
-            lastNightMode = current
-            requestRefresh("configuration night mode changed")
-        }
+        if (current == Configuration.UI_MODE_NIGHT_UNDEFINED || current == lastNightMode) return
+        lastNightMode = current
+        if (destroying || !isNeeded(this)) return
+        IconRefreshDiagnostics.detected(this, current == Configuration.UI_MODE_NIGHT_YES)
+        requestRefresh("configuration night mode changed")
     }
 
     private fun registerThemeSignals() {
@@ -198,7 +199,8 @@ class BackgroundMonitorService : Service() {
 
     private fun requestRefresh(reason: String) {
         if (destroying || !isNeeded(this)) return
-        if (!ThemeRefreshController.canWriteSettings(this) || !ThemeRefreshController.isPackInstalled(this)) {
+        if (!ThemeRefreshController.canWriteSettings(this) || !ThemeRefreshController.isPackInstalled(this) ||
+            !IconPackSelector.isSelected(this)) {
             recordReadiness()
             return
         }
@@ -218,6 +220,7 @@ class BackgroundMonitorService : Service() {
         // Nothing Launcher can acknowledge selector changes while asleep but retain day/night artwork.
         // Leave the request unconsumed until its configuration can catch up after wake/unlock.
         if (!canRefreshTheme()) {
+            IconRefreshDiagnostics.deferred(this)
             ThemeRefreshController.recordStatus(this, "Theme refresh waiting for screen unlock")
             updateNotification(R.drawable.ic_notification_waiting, ThemeRefreshController.status(this))
             return
@@ -241,6 +244,7 @@ class BackgroundMonitorService : Service() {
             return
         }
         busy = true
+        val event = IconRefreshDiagnostics.pending(this)
         updateNotification(R.drawable.ic_notification_sync_animated, "Refreshing icons for the system theme")
         worker.execute {
             var succeeded = false
@@ -254,6 +258,13 @@ class BackgroundMonitorService : Service() {
                     busy = false
                     if (!destroying && isNeeded(this)) {
                         if (!canRefreshTheme()) schedule.request(SystemClock.elapsedRealtime())
+                        else if (schedule.nextAt() == null) {
+                            IconRefreshDiagnostics.finish(this, event, when {
+                                succeeded -> "completed"
+                                !IconPackSelector.isSelected(this) -> "skipped (pack not selected)"
+                                else -> "failed"
+                            })
+                        }
                         updateNotification(if (succeeded) R.drawable.ic_notification_success else R.drawable.ic_notification_waiting,
                             ThemeRefreshController.status(this))
                         armRefresh()
@@ -264,13 +275,22 @@ class BackgroundMonitorService : Service() {
     }
 
     private fun recordReadiness() {
+        val installed = ThemeRefreshController.isPackInstalled(this)
+        val selected = installed && IconPackSelector.isSelected(this)
+        val access = ThemeRefreshController.canWriteSettings(this)
         ThemeRefreshController.recordStatus(this, when {
-            !ThemeRefreshController.canWriteSettings(this) -> "Theme refresh paused: allow Modify system settings"
-            !ThemeRefreshController.isPackInstalled(this) -> "Theme refresh waiting for the generated icon pack to be installed"
+            !installed -> "Theme refresh waiting for the generated icon pack to be installed"
+            !selected -> "IconGen isn’t selected in Nothing Launcher"
+            !access -> "Theme refresh paused: allow Modify system settings"
             else -> "Theme monitor active"
         })
+        IconRefreshDiagnostics.finish(this, IconRefreshDiagnostics.pending(this), when {
+            !installed -> "skipped (pack not installed)"
+            !selected -> "skipped (pack not selected)"
+            else -> "failed (Settings access missing)"
+        })
         if (!busy) updateNotification(R.drawable.ic_notification_waiting, ThemeRefreshController.status(this))
-        if (!ThemeRefreshController.canWriteSettings(this)) {
+        if (!access && selected) {
             IconPackBuildService.postThemeAccessReminder(this, "Android does not allow IconGen to write system settings.")
         }
     }

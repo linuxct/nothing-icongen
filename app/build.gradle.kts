@@ -15,7 +15,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // CI computes the next release version; local builds default to this release.
-        versionCode = System.getenv("CI_VERSION_CODE")?.toIntOrNull() ?: 18
+        versionCode = System.getenv("CI_VERSION_CODE")?.toIntOrNull() ?: 19
         versionName = System.getenv("CI_VERSION_NAME") ?: "1.0.0.$versionCode"
     }
 
@@ -48,8 +48,14 @@ android {
     }
 
     buildFeatures {
+        aidl = true
         viewBinding = true
         buildConfig = true
+    }
+
+    sourceSets["main"].apply {
+        java.srcDir("../shared/src/main/java")
+        aidl.srcDir("../shared/src/main/aidl")
     }
 
     packaging {

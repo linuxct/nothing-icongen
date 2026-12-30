@@ -15,9 +15,14 @@ object ThemeRefreshController {
 
     @Synchronized
     fun setEnabled(context: Context, enabled: Boolean) {
-        preferences(context).edit().putBoolean(ENABLED, enabled).commit()
-        if (!enabled) IconPackBuildService.cancelThemeAccessReminder(context)
+        saveEnabled(context, enabled)
         sync(context, refresh = enabled)
+    }
+
+    /** Setup writes this before publishing completion, then syncs the monitor once. */
+    internal fun saveEnabled(context: Context, enabled: Boolean) {
+        preferences(context).edit().putBoolean(ENABLED, enabled).commit()
+        if (!enabled) IconRefreshDiagnostics.finish(context, IconRefreshDiagnostics.pending(context), "stopped (monitor disabled)")
     }
 
     fun sync(context: Context, refresh: Boolean = false) = BackgroundMonitorService.sync(context, refresh)
@@ -28,12 +33,15 @@ object ThemeRefreshController {
         val state = when {
             restorationPending(context) && !canWriteSettings(context) ->
                 "Icon selector recovery needs Modify system settings access"
+            isPackInstalled(context) && !IconPackSelector.isSelected(context) ->
+                "IconGen isn’t selected in Nothing Launcher"
             IconPackInstaller.pendingReapplyVersion(context) != null && !canWriteSettings(context) ->
                 "Installed icon pack reapply paused: allow Modify system settings"
             IconPackInstaller.pendingReapplyVersion(context) != null &&
                 !IconPackInstaller.canReapplyInstalledPack(context) ->
                 "Icon pack reapply waiting for the verified installed update"
-            IconPackInstaller.pendingReapplyVersion(context) != null && !LauncherRefreshAccess.isGranted(context) ->
+            IconPackInstaller.pendingReapplyVersion(context) != null && IconPackInstaller.needsLauncherPreparation(context) &&
+                !LauncherRefreshAccess.isGranted(context) ->
                 LauncherRefreshAccess.REQUIRED_MESSAGE
             IconPackInstaller.pendingReapplyVersion(context) != null ->
                 "Installed icon pack waiting to be reapplied"

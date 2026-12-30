@@ -52,7 +52,7 @@ class IconPackSelectorTest {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         setWriteAccess(true)
         ShadowSettings.setCanDrawOverlays(true)
-        Settings.System.putString(context.contentResolver, "nothing_icon_pack", null)
+        Settings.System.putString(context.contentResolver, "nothing_icon_pack", PackageChangeReceiver.PACK_PACKAGE)
         installPack(43)
         selector = IconPackSelector(now = { time }, sleep = { delay ->
             sleeps.add(delay)
@@ -82,6 +82,69 @@ class IconPackSelectorTest {
         return IconPackInstaller.pendingReapply(context)!!
     }
 
+    @Test fun neverClaimsTheDefaultOrAnotherPackOnInstallThemeChangeOrManualRefresh() {
+        for (pack in listOf(null, "THEMED_ICONS_NOTHING", "third.party.pack")) {
+            Settings.System.putString(context.contentResolver, "nothing_icon_pack", pack)
+            assertFalse(IconPackSelectionJobService.applyInstalledPack(context, pending(),
+                cancelled = { false }, selector = selector, prepare = { fail("Unexpected launcher preparation") }))
+            assertNull(IconPackInstaller.pendingReapply(context))
+            assertFalse(selector.apply(context, themeRequested = true))
+            assertFalse(selector.apply(context, manual = true))
+            assertEquals(pack, selected())
+            assertTrue(sleeps.isEmpty())
+        }
+    }
+
+    @Test fun changingSelectionDuringSettleOrRestoreWinsOverOurWritesAndRetries() {
+        for (switchAt in listOf(500L, 1_000L)) {
+            time = 0L
+            Settings.System.putString(context.contentResolver, "nothing_icon_pack", PackageChangeReceiver.PACK_PACKAGE)
+            val transaction = IconPackSelector(now = { time }, sleep = { delay ->
+                time += delay
+                if (time == switchAt) Settings.System.putString(context.contentResolver, "nothing_icon_pack", "user.choice")
+            })
+            assertFalse(transaction.apply(context, install = pending()))
+            assertEquals("user.choice", selected())
+            assertNull(IconPackInstaller.pendingReapply(context))
+            assertFalse(ThemeRefreshController.restorationPending(context))
+        }
+    }
+
+    @Test fun recoveringAfterProcessDeathNeverRestoresOverANewSelection() {
+        ThemeRefreshController.setRestorationPending(context, true)
+        Settings.System.putString(context.contentResolver, "nothing_icon_pack", "user.choice")
+        assertTrue(selector.restore(context))
+        assertEquals("user.choice", selected())
+        assertFalse(ThemeRefreshController.restorationPending(context))
+    }
+
+    @Test fun unchangedPackOnlyRefreshesSelectedIconsWithoutRequiringLauncherPreparation() {
+        ShadowSettings.setCanDrawOverlays(false)
+        prefs("theme_refresh").edit().putBoolean("enabled", false).commit()
+        assertFalse(IconPackInstaller.refreshUnchanged(context, 42, true))
+        assertNull(IconPackInstaller.pendingReapply(context))
+        assertTrue(IconPackInstaller.refreshUnchanged(context, 43, true))
+        val request = requireNotNull(IconPackInstaller.pendingReapply(context))
+        assertTrue(IconPackSelectionJobService.applyInstalledPack(context, request, cancelled = { false },
+            selector = selector, prepare = { fail("No new entities to load") }))
+        assertEquals(listOf(500L), temporaryIntervals)
+        assertNull(IconPackInstaller.pendingReapply(context))
+        Settings.System.putString(context.contentResolver, "nothing_icon_pack", "user.choice")
+        assertTrue(IconPackInstaller.refreshUnchanged(context, 43, true))
+        assertNull(IconPackInstaller.pendingReapply(context))
+        assertEquals("user.choice", selected())
+    }
+
+    @Test fun manualRefreshWithMonitoringOffDoesNotBuildOrEnableAutomation() {
+        prefs("theme_refresh").edit().putBoolean("enabled", false).commit()
+        assertTrue(selector.apply(context, manual = true))
+        assertEquals(listOf(500L), temporaryIntervals)
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
+        assertFalse(ThemeRefreshController.isEnabled(context))
+        assertNull(context.getSystemService(JobScheduler::class.java).getPendingJob(BuildCoordinator.JOB_ID))
+        assertNull(IconPackInstaller.pendingReapply(context))
+    }
+
     @Test fun confirmedInstallAppliesWithBothTogglesOffWithoutMonitorOrReminder() {
         prefs("theme_refresh").edit().putBoolean("enabled", false).commit()
         prefs("auto_update").edit().putBoolean("enabled", false).commit()
@@ -102,7 +165,7 @@ class IconPackSelectorTest {
                 selector = selector, prepare = { throw SecurityException("Launcher preparation rejected") })
         }
         assertEquals(request, IconPackInstaller.pendingReapply(context))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
         assertTrue(sleeps.isEmpty())
         assertFalse(ThemeRefreshController.restorationPending(context))
     }
@@ -113,7 +176,7 @@ class IconPackSelectorTest {
         assertFalse(IconPackSelectionJobService.applyInstalledPack(context, stale,
             cancelled = { false }, selector = selector, prepare = { fail("Stale request prepared launcher") }))
         assertEquals(current, IconPackInstaller.pendingReapply(context))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
         assertTrue(sleeps.isEmpty())
     }
 
@@ -124,7 +187,7 @@ class IconPackSelectorTest {
         assertFalse(IconPackSelectionJobService.applyInstalledPack(context, request,
             cancelled = { false }, selector = selector, prepare = { fail("Preparation launched without access") }))
         assertEquals(request, IconPackInstaller.pendingReapply(context))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
         assertTrue(sleeps.isEmpty())
         assertNull(shadowOf(context).nextStartedActivity)
         assertNull(shadowOf(context).nextStartedService)
@@ -168,7 +231,7 @@ class IconPackSelectorTest {
         assertEquals(IconPackSelectionJobService.POST_INSTALL_SETTLE_MS,
             requireNotNull(scheduler.getPendingJob(IconPackSelectionJobService.JOB_ID)).minLatencyMillis)
         assertEquals(request, IconPackInstaller.pendingReapply(context))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
     }
 
     @Test fun restorationAccessRecoveryNeverRequiresPickerPreparationGrant() {
@@ -193,7 +256,7 @@ class IconPackSelectorTest {
     @Test fun disableBeforeFirstWriteCancelsThemeWithoutChangingSelector() {
         duringSleep = { prefs("theme_refresh").edit().putBoolean("enabled", false).commit() }
         assertFalse(selector.apply(context, themeRequested = true))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
         assertFalse(ThemeRefreshController.restorationPending(context))
         assertTrue(temporaryIntervals.isEmpty())
     }
@@ -219,7 +282,7 @@ class IconPackSelectorTest {
         var stopped = false
         duringSleep = { stopped = true }
         assertFalse(selector.apply(context, install = request, cancelled = { stopped }))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
         assertEquals(request, IconPackInstaller.pendingReapply(context))
         assertFalse(ThemeRefreshController.restorationPending(context))
     }
@@ -230,7 +293,7 @@ class IconPackSelectorTest {
         val request = pending()
         assertFalse(selector.apply(context, install = request))
         assertEquals(request, IconPackInstaller.pendingReapply(context))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
         assertTrue(manager.activeNotifications.none { it.id == 1024 || it.id == 44 })
         setWriteAccess(true)
         assertTrue(selector.apply(context, install = request))
@@ -241,7 +304,7 @@ class IconPackSelectorTest {
         val request = pending(version = 44)
         assertFalse(selector.apply(context, install = request))
         assertEquals(request, IconPackInstaller.pendingReapply(context))
-        assertNull(selected())
+        assertEquals(PackageChangeReceiver.PACK_PACKAGE, selected())
         assertTrue(sleeps.isEmpty())
     }
 

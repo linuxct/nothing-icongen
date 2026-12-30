@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Define the same signature permission even when Installer is installed first. -->
+    <permission android:name="space.linuxct.nothing.icongen.permission.ADOPT_PAIRING"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="space.linuxct.nothing.icongen.permission.ADOPT_PAIRING" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" tools:node="remove" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" tools:node="remove" />
+    <queries>
+        <package android:name="space.linuxct.nothing.icongen" />
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/installer_data_rules"
+        android:icon="@drawable/ic_launcher"
+        android:label="IconGen Installer"
+        android:theme="@style/Theme.NothingIconGenerator"
+        android:usesCleartextTraffic="false">
+        <activity android:name=".InstallerActivity" android:exported="true" android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name=".WirelessSetupService" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-initiated on-device wireless debugging pairing via notification reply while Android Settings stays in front" />
+        </service>
+    </application>
+</manifest>

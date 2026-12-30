@@ -14,6 +14,25 @@ internal class IconPackSelector(
         val shared = IconPackSelector()
         private const val SELECTOR = "nothing_icon_pack"
         private const val TEMPORARY_PACK = "THEMED_ICONS_NOTHING"
+
+        /** Only our own interrupted selector cycle counts as still using IconGen. */
+        fun isSelected(context: Context): Boolean = try {
+            when (Settings.System.getString(context.contentResolver, SELECTOR)) {
+                PackageChangeReceiver.PACK_PACKAGE -> true
+                TEMPORARY_PACK -> ThemeRefreshController.restorationPending(context)
+                else -> false
+            }
+        } catch (_: SecurityException) {
+            false
+        }
+
+        fun skipIfUnselected(context: Context, install: IconPackInstaller.ReapplyRequest?): Boolean {
+            if (isSelected(context)) return false
+            // Do not defer a re-selection until after the user has left the launcher picker.
+            if (install != null) IconPackInstaller.completeReapply(context, install)
+            ThemeRefreshController.recordStatus(context, "IconGen isn’t selected in Nothing Launcher")
+            return true
+        }
     }
 
     private var lastStart: Long? = null
@@ -23,14 +42,15 @@ internal class IconPackSelector(
         context: Context,
         install: IconPackInstaller.ReapplyRequest? = null,
         themeRequested: Boolean = false,
+        manual: Boolean = false,
         cancelled: () -> Boolean = { false },
     ): Boolean {
         fun permitted(): Boolean = !cancelled() && if (install != null) {
             IconPackInstaller.pendingReapply(context) == install &&
                 IconPackInstaller.canReapplyInstalledPack(context)
-        } else themeRequested && OnboardingState.isComplete(context) && ThemeRefreshController.isEnabled(context)
+        } else OnboardingState.isComplete(context) && (manual || themeRequested && ThemeRefreshController.isEnabled(context))
 
-        if (!permitted()) return false
+        if (!permitted() || !restore(context) || skipIfUnselected(context, install)) return false
         val due = lastStart?.plus(5_000L) ?: now()
         while (now() < due) {
             if (!permitted()) return false
@@ -41,7 +61,6 @@ internal class IconPackSelector(
             failure(context, "Icon pack reapply paused: Modify system settings access and the installed pack are required")
             return false
         }
-        if (ThemeRefreshController.restorationPending(context) && !restore(context)) return false
         lastStart = now()
         var restorationRequired = false
         var firstWriteSucceeded = false
@@ -50,8 +69,13 @@ internal class IconPackSelector(
         var restored = false
         try {
             sleep(500L)
-            if (!permitted()) return false
+            if (!permitted() || skipIfUnselected(context, install)) return false
             check(ThemeRefreshController.setRestorationPending(context, true)) { "Could not persist icon selector recovery" }
+            if (Settings.System.getString(context.contentResolver, SELECTOR) != PackageChangeReceiver.PACK_PACKAGE) {
+                ThemeRefreshController.setRestorationPending(context, false)
+                if (install != null) IconPackInstaller.completeReapply(context, install)
+                return false
+            }
             restorationRequired = true
             firstWriteSucceeded = Settings.System.putString(context.contentResolver, SELECTOR, TEMPORARY_PACK)
             check(firstWriteSucceeded) { "Android rejected the temporary icon selector" }
@@ -64,9 +88,10 @@ internal class IconPackSelector(
             failed = true
             failure(context, "Android could not select the icon pack", e)
         } finally {
-            if (restorationRequired) restored = restore(context, force = firstWriteSucceeded)
+            if (restorationRequired) restored = restore(context)
             if (interrupted) Thread.currentThread().interrupt()
         }
+        if (restored && skipIfUnselected(context, install)) return false
         val succeeded = firstWriteSucceeded && restored && !interrupted && !failed
         if (succeeded) {
             if (install != null) IconPackInstaller.completeReapply(context, install)
@@ -80,14 +105,16 @@ internal class IconPackSelector(
 
     /** Recovery is allowed before onboarding and after disable; it only undoes OUR temporary write. */
     @Synchronized
-    fun restore(context: Context, force: Boolean = false): Boolean {
-        if (!force && !ThemeRefreshController.restorationPending(context)) return true
+    fun restore(context: Context): Boolean {
+        if (!ThemeRefreshController.restorationPending(context)) return true
         return try {
-            if (force || Settings.System.getString(context.contentResolver, SELECTOR) == TEMPORARY_PACK) {
+            if (Settings.System.getString(context.contentResolver, SELECTOR) == TEMPORARY_PACK) {
                 check(ThemeRefreshController.canWriteSettings(context)) { "Modify system settings access is needed to restore the pack" }
                 check(ThemeRefreshController.isPackInstalled(context)) { "The generated pack is not installed" }
-                check(Settings.System.putString(context.contentResolver, SELECTOR, PackageChangeReceiver.PACK_PACKAGE)) {
-                    "Android rejected restoring the generated icon pack"
+                if (Settings.System.getString(context.contentResolver, SELECTOR) == TEMPORARY_PACK) {
+                    check(Settings.System.putString(context.contentResolver, SELECTOR, PackageChangeReceiver.PACK_PACKAGE)) {
+                        "Android rejected restoring the generated icon pack"
+                    }
                 }
             }
             check(ThemeRefreshController.setRestorationPending(context, false)) { "Could not clear selector recovery" }

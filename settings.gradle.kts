@@ -20,4 +20,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "NothingIconGenerator"
-include(":app")
+include(":app", ":installer")

@@ -27,8 +27,8 @@ object IconPackAssembler {
         check(preferences.edit().putLong("last_code", next).commit()) { "Cannot persist icon pack version" }
         return PackVersion(next.toInt(), next.toString())
     }
-    private const val MIN_SDK = 33
-    private const val TARGET_SDK = 37
+    internal const val MIN_SDK = 33
+    internal const val TARGET_SDK = 37
     internal const val PACKAGE_NAME = "com.nothing.icongen.pack"
     const val COMPILE_DIR_PREFIX = "apk_compile_"
 
@@ -39,7 +39,6 @@ object IconPackAssembler {
         val darkPng: File,
     )
 
-    @Synchronized
     fun prepareResources(
         context: Context,
         outputDir: File,
@@ -47,19 +46,49 @@ object IconPackAssembler {
         palette: ThemeColors.Palette,
         cancellation: BuildCoordinator.Cancellation = BuildCoordinator.cancellation(context),
     ): File {
+        prepareUnlessInstalled(context, outputDir, entries, cancellation, emptyMap(), automatic = false)
+        return outputDir
+    }
+
+    /** Returns the matching installed version, or publishes a complete resource directory. */
+    @Synchronized
+    internal fun prepareUnlessInstalled(
+        context: Context,
+        outputDir: File,
+        entries: List<PackEntry>,
+        cancellation: BuildCoordinator.Cancellation,
+        checksums: Map<File, String>,
+        automatic: Boolean,
+    ): Long? {
         val started = SystemClock.elapsedRealtime()
         cancellation.checkpoint()
         val ordered = entries.sortedBy { it.componentName }
         require(ordered.map { it.componentName }.distinct().size == ordered.size) { "Duplicate launcher component" }
         require(ordered.map { packDrawableName(it.componentName) }.distinct().size == ordered.size) { "Colliding drawable names" }
+        val contents = PackContents(
+            manifest(PackVersion(0, "0")), appfilter(ordered), values(context), SPLITS,
+            artwork(context, ordered, checksums, cancellation),
+        )
+        if (automatic) {
+            InstalledPack.matchingVersion(context, contents, cancellation)?.let { return it }
+        }
+        cancellation.checkpoint()
         outputDir.parentFile?.mkdirs()
         val staged = File(outputDir.parentFile, ".${outputDir.name}_${System.nanoTime()}").apply { check(mkdirs()) }
         val previous = File(outputDir.parentFile, ".${outputDir.name}_previous_${System.nanoTime()}")
         try {
-            generateManifest(staged, reserveVersion(context))
-            generateAppfilter(staged, ordered)
-            generateResources(context, staged, ordered, cancellation)
-            generateResourceFiles(context, staged)
+            File(staged, "AndroidManifest.xml").writeText(manifest(reserveVersion(context)))
+            val xml = File(staged, "res/xml").apply { mkdirs() }
+            File(xml, "appfilter.xml").writeText(contents.appfilter)
+            File(xml, "splits.xml").writeText(contents.splits)
+            File(staged, "res/values").mkdirs()
+            File(staged, "res/values/appfilter.xml").writeText(contents.values)
+            File(staged, "res/raw").mkdirs()
+            File(staged, PackContents.INDEX).writeText(contents.index)
+            for (image in contents.images) {
+                cancellation.checkpoint()
+                reusePng(image.source, File(staged, image.path))
+            }
             cancellation.checkpoint()
             if (outputDir.exists()) check(outputDir.renameTo(previous)) { "Cannot move previous resource inventory" }
             if (!staged.renameTo(outputDir)) {
@@ -67,7 +96,7 @@ object IconPackAssembler {
                 error("Cannot publish resource inventory")
             }
             Log.d(TAG, "Prepared resources: entries=${ordered.size} ms=${SystemClock.elapsedRealtime() - started}")
-            return outputDir
+            return null
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             throw RuntimeException("Resource assembly failed: ${e.message}", e)
@@ -174,10 +203,7 @@ object IconPackAssembler {
         }
     }
 
-    private fun generateManifest(outputDir: File, version: PackVersion) {
-        val manifestFile = File(outputDir, "AndroidManifest.xml")
-
-        val manifestXml = """<?xml version="1.0" encoding="utf-8"?>
+    private fun manifest(version: PackVersion) = """<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="$PACKAGE_NAME"
     android:versionCode="${version.code}"
@@ -215,16 +241,8 @@ object IconPackAssembler {
     </application>
 </manifest>
 """
-        manifestFile.writeText(manifestXml)
-    }
 
-    private fun generateAppfilter(
-        outputDir: File,
-        entries: List<PackEntry>,
-    ) {
-        val xmlDir = File(outputDir, "res/xml")
-        xmlDir.mkdirs()
-
+    private fun appfilter(entries: List<PackEntry>): String {
         // Drawable references use plain resource names, without a "drawable/" prefix.
         val appfilterXml = StringBuilder()
         appfilterXml.append("""<?xml version="1.0" encoding="utf-8"?>
@@ -248,50 +266,51 @@ object IconPackAssembler {
             )
         }
         appfilterXml.append("</resources>\n")
-        File(xmlDir, "appfilter.xml").writeText(appfilterXml.toString())
+        return appfilterXml.toString()
     }
+
+    private val invalidResourceCharacter = Regex("[^a-z0-9]")
 
     /** Must match the drawable names written into appfilter.xml and the produced PNGs. */
     internal fun packDrawableName(componentName: String): String =
-        "icon_" + componentName.lowercase(java.util.Locale.ROOT).replace(Regex("[^a-z0-9]"), "_")
+        "icon_" + componentName.lowercase(java.util.Locale.ROOT).replace(invalidResourceCharacter, "_")
 
-    private fun generateResources(
+    private fun artwork(
         context: Context,
-        outputDir: File,
         entries: List<PackEntry>,
+        checksums: Map<File, String>,
         cancellation: BuildCoordinator.Cancellation,
-    ) {
-        val drawableDir = File(outputDir, "res/drawable").apply { mkdirs() }
-        val drawableNightDir = File(outputDir, "res/drawable-night").apply { mkdirs() }
+    ): List<PackContents.Image> {
+        val images = ArrayList<PackContents.Image>(entries.size * 2 + 3)
         val artworkCache = File(context.cacheDir, "pack_artwork_v1").apply { mkdirs() }
         artworkCache.listFiles { file -> file.name.startsWith('.') }?.forEach { it.delete() }
         val lightPalette = ThemeColors.resolve(context, dark = false)
         val darkPalette = ThemeColors.resolve(context, dark = true)
         val appRevision = context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime
 
-        fun cachedArtwork(key: String, destination: File, create: () -> Bitmap) {
+        fun cachedArtwork(key: String, path: String, create: () -> Bitmap) {
             cancellation.checkpoint()
             val id = AaptResourceCache.digest(key.toByteArray())
             val source = File(artworkCache, "$id.png")
             val checksum = File(artworkCache, "$id.sha256")
-            val valid = try {
-                source.isFile && checksum.readText() == AaptResourceCache.digest(source)
-            } catch (_: java.io.IOException) { false }
-            if (!valid) {
+            val verified = try {
+                if (source.isFile) checksum.readText().takeIf { it == AaptResourceCache.digest(source) } else null
+            } catch (_: java.io.IOException) { null }
+            val digest = verified ?: run {
                 val temporary = File(artworkCache, ".$id.${System.nanoTime()}")
                 val bitmap = create()
                 try {
                     saveBitmapAsPng(bitmap, temporary)
                     check(temporary.renameTo(source)) { "Cannot publish cached artwork" }
-                    checksum.writeText(AaptResourceCache.digest(source))
+                    AaptResourceCache.digest(source).also { checksum.writeText(it) }
                 } finally { bitmap.recycle(); temporary.delete() }
             }
             source.setLastModified(System.currentTimeMillis())
-            reusePng(source, destination)
+            images.add(PackContents.Image(path, source, digest))
         }
 
         cachedArtwork("launcher-v1:$appRevision:${context.resources.configuration}",
-            File(outputDir, "res/mipmap-nodpi/ic_launcher.png")) {
+            "res/mipmap-nodpi/ic_launcher.png") {
             Bitmap.createBitmap(IconArtwork.ICON_SIZE, IconArtwork.ICON_SIZE, Bitmap.Config.ARGB_8888).also { bitmap ->
                 val artwork = requireNotNull(context.getDrawable(R.drawable.ic_icon_pack))
                 artwork.setBounds(0, 0, bitmap.width, bitmap.height)
@@ -299,53 +318,44 @@ object IconPackAssembler {
             }
         }
         // Allocate encoder bitmap buffers only on a cache miss.
-        for ((colors, directory) in listOf(lightPalette to drawableDir, darkPalette to drawableNightDir)) {
+        for ((colors, directory) in listOf(lightPalette to "drawable", darkPalette to "drawable-night")) {
             cachedArtwork("plate-v1:$appRevision:${colors.foreground}:${colors.background}:${colors.isDark}",
-                File(directory, "icon_background.png")) {
+                "res/$directory/icon_background.png") {
                 PackIconEncoder().use { encoder ->
                     val plate = IconArtwork.buildPlate(colors)
                     try { encoder.encode(plate) } finally { plate.recycle() }
                 }
             }
         }
+        // At this point only the shared artwork is in the list. Keep it pinned until publication.
+        artworkCache.listFiles { file -> file.extension == "png" }?.sortedByDescending { it.lastModified() }
+            ?.drop(24)?.filterNot { file -> images.any { it.source == file } }
+            ?.forEach { it.delete(); File(artworkCache, "${it.nameWithoutExtension}.sha256").delete() }
         for (entry in entries) {
             cancellation.checkpoint()
             val name = "${packDrawableName(entry.componentName)}.png"
-            reusePng(entry.lightPng, File(drawableDir, name))
-            reusePng(entry.darkPng, File(drawableNightDir, name))
+            images.add(PackContents.Image("res/drawable/$name", entry.lightPng,
+                checksums[entry.lightPng] ?: AaptResourceCache.digest(entry.lightPng)))
+            images.add(PackContents.Image("res/drawable-night/$name", entry.darkPng,
+                checksums[entry.darkPng] ?: AaptResourceCache.digest(entry.darkPng)))
         }
-        // The active build now owns links/copies, so old cached artwork can be bounded safely.
-        artworkCache.listFiles { file -> file.extension == "png" }?.sortedByDescending { it.lastModified() }
-            ?.drop(24)?.forEach { it.delete(); File(artworkCache, "${it.nameWithoutExtension}.sha256").delete() }
+        return images
     }
 
-    private fun generateResourceFiles(context: Context, outputDir: File) {
-        val valuesDir = File(outputDir, "res/values")
-        valuesDir.mkdirs()
-
-        val appfilterRes = File(valuesDir, "appfilter.xml")
-        appfilterRes.writeText(
-            """<?xml version="1.0" encoding="utf-8"?>
+    private fun values(context: Context) = """<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="appfilter">
         <item>@xml/appfilter</item>
     </string-array>
     <string name="app_label">${xmlEscape(context.getString(R.string.icon_pack_name))}</string>
 </resources>
-""",
-        )
+"""
 
-        val xmlDir = File(outputDir, "res/xml")
-        xmlDir.mkdirs()
-        val splitsXml = File(xmlDir, "splits.xml")
-        splitsXml.writeText(
-            """<?xml version="1.0" encoding="utf-8"?>
+    private const val SPLITS = """<?xml version="1.0" encoding="utf-8"?>
 <split-meta xmlns:android="http://schemas.android.com/apk/res/android">
     <density-splits mode="base__density" />
 </split-meta>
-""",
-        )
-    }
+"""
 
     private fun saveBitmapAsPng(bitmap: Bitmap, file: File) {
         file.parentFile?.mkdirs()

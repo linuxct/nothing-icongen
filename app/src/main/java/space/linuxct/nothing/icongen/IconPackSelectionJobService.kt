@@ -31,7 +31,8 @@ class IconPackSelectionJobService : JobService() {
         fun scheduleAfterAccessChange(context: Context) {
             if (!ThemeRefreshController.canWriteSettings(context) || !ThemeRefreshController.isPackInstalled(context)) return
             val canRestore = ThemeRefreshController.restorationPending(context)
-            val canApply = IconPackInstaller.canReapplyInstalledPack(context) && LauncherRefreshAccess.isGranted(context)
+            val canApply = IconPackInstaller.canReapplyInstalledPack(context) &&
+                (!IconPackInstaller.needsLauncherPreparation(context) || LauncherRefreshAccess.isGranted(context))
             if (canRestore || canApply) schedule(context, replaceExisting = true)
         }
 
@@ -66,7 +67,8 @@ class IconPackSelectionJobService : JobService() {
         ): Boolean {
             if (cancelled() || IconPackInstaller.pendingReapply(context) != request ||
                 !IconPackInstaller.canReapplyInstalledPack(context)) return false
-            if (!ThemeRefreshController.canWriteSettings(context)) {
+            if (IconPackSelector.skipIfUnselected(context, request)) return false
+            if (!request.prepareLauncher || !ThemeRefreshController.canWriteSettings(context)) {
                 return selector.apply(context, install = request, cancelled = cancelled)
             }
             if (!LauncherRefreshAccess.isGranted(context)) {

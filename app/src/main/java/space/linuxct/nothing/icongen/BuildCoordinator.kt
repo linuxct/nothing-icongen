@@ -35,6 +35,7 @@ object BuildCoordinator {
     private const val REQUESTED = "requested"
     private const val COMPLETED = "completed"
     private const val MANUAL = "manual"
+    private const val CHANGED_PACKAGES = "changed_packages"
     private const val CANCELLATION = "cancellation_generation"
     private const val STOPPED_MESSAGE = "stopped_message"
     private const val DEFER_UNTIL = "defer_until"
@@ -140,7 +141,7 @@ object BuildCoordinator {
     fun reset() { update { State() } }
 
     @Synchronized
-    fun start(context: Context, trigger: String) {
+    fun start(context: Context, trigger: String, changedPackages: Set<String> = emptySet()) {
         val automatic = trigger.startsWith("package:")
         if (automatic && (!OnboardingState.isComplete(context) || !autoUpdateEnabled(context))) return
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -148,10 +149,15 @@ object BuildCoordinator {
         val now = System.currentTimeMillis()
         // Store updates install apps one by one. A change during the short wait or the build
         // means a burst: drop the build and wait for a longer quiet gap.
-        val burst = automatic && (now < prefs.getLong(DEFER_UNTIL, 0) || state.isRunning)
+        val burst = automatic && (now < prefs.getLong(DEFER_UNTIL, 0) || active != null || state.isRunning)
         val settle = if (!automatic) 0L else if (burst) BURST_SETTLE_MS else FIRST_SETTLE_MS
         val editor = prefs.edit().putLong(REQUESTED, next).remove(STOPPED_MESSAGE)
-        if (automatic) editor.putLong(DEFER_UNTIL, now + settle) else editor.putLong(MANUAL, next).remove(DEFER_UNTIL)
+        if (automatic) {
+            // Warm preparation consumes dirty cache leases before comparison. Retain the
+            // actual package events until the coalesced generation is acknowledged.
+            val packages = prefs.getStringSet(CHANGED_PACKAGES, null).orEmpty() + changedPackages
+            editor.putLong(DEFER_UNTIL, now + settle).putStringSet(CHANGED_PACKAGES, packages)
+        } else editor.putLong(MANUAL, next).remove(DEFER_UNTIL)
         editor.commit()
         Log.d("BuildCoordinator", "Requested generation=$next trigger=$trigger settle=$settle")
         if (burst && active?.supersede() == true) {
@@ -184,7 +190,7 @@ object BuildCoordinator {
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             prefs.edit().putLong(CANCELLATION, prefs.getLong(CANCELLATION, 0) + 1)
                 .putLong(COMPLETED, prefs.getLong(REQUESTED, 0))
-                .putString(STOPPED_MESSAGE, "All generation stopped").commit()
+                .remove(CHANGED_PACKAGES).putString(STOPPED_MESSAGE, "All generation stopped").commit()
             active?.cancel()
             activePreparation?.cancel()
             DirtyIconQueue.discard(context)
@@ -221,9 +227,16 @@ object BuildCoordinator {
 
     @Synchronized fun completeRequest(context: Context, request: Long) {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (request > prefs.getLong(COMPLETED, 0)) prefs.edit().putLong(COMPLETED, request).commit()
+        if (request > prefs.getLong(COMPLETED, 0)) {
+            val edit = prefs.edit().putLong(COMPLETED, request)
+            if (request == prefs.getLong(REQUESTED, 0)) edit.remove(CHANGED_PACKAGES)
+            edit.commit()
+        }
         Log.d("BuildCoordinator", "Acknowledged generation=$request")
     }
+
+    internal fun changedPackages(context: Context): Set<String> =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getStringSet(CHANGED_PACKAGES, null).orEmpty()
 
     internal fun recordPackInstall(context: Context) {
         check(context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -278,13 +291,14 @@ object BuildCoordinator {
         update { State(phase = Phase.QUEUED, message = "Queued — waiting for Android to permit generation") }
     }
 
-    /** The installer acknowledges a snapshot only after its recoverable operation is persisted. */
+    /** Acknowledge only a recoverable install or a verified match against the live pack. */
     fun runPending(context: Context, stopped: () -> Boolean) {
         if (stopped()) return
         IconPackInstaller.restoreState(context)
         if (!OnboardingState.isComplete(context)) return
         while (!stopped() && !IconPackInstaller.hasPendingOperation(context)) {
             val target: Long
+            val automatic: Boolean
             val cancellation: Cancellation
             synchronized(this) {
                 val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -295,8 +309,12 @@ object BuildCoordinator {
                     schedule(context)
                     return
                 }
-                if (prefs.getLong(MANUAL, 0) <= prefs.getLong(COMPLETED, 0) && !autoUpdateEnabled(context)) {
-                    prefs.edit().putLong(COMPLETED, target).commit()
+                // A manual request is a force-build until acknowledged, even when a later
+                // package event supersedes its worker and becomes the new generation.
+                automatic = prefs.getLong(MANUAL, 0) <= prefs.getLong(COMPLETED, 0)
+                if (automatic && !autoUpdateEnabled(context)) {
+                    completeRequest(context, target)
+                    update { State() }
                     return
                 }
                 cancellation = BuildCoordinator.cancellation(context, stopped)
@@ -305,15 +323,37 @@ object BuildCoordinator {
             try {
                 cancellation.checkpoint()
                 if (!IconPackInstaller.beginBuild(context, cancellation)) return
-                val fingerprint = PackageChangeMonitor.fingerprint(context)
+                val sources = PackageChangeMonitor.identities(context)
+                val fingerprint = PackageChangeMonitor.fingerprint(sources)
                 cancellation.checkpoint()
                 Log.d("BuildCoordinator", "Building generation=$target fingerprint=$fingerprint")
-                val apk = IconPackBuildService.build(context, cancellation)
-                cancellation.beginInstall()
-                IconPackInstaller.install(context, apk, target, fingerprint, cancellation)
+                when (val result = IconPackBuildService.build(context, cancellation, automatic, sources)) {
+                    is IconPackBuildService.Outcome.Compiled -> {
+                        cancellation.beginInstall()
+                        IconPackInstaller.install(context, result.apk, target, fingerprint, cancellation)
+                    }
+                    is IconPackBuildService.Outcome.Unchanged -> {
+                        // Same lock order as an install result. Stop and superseding requests must
+                        // not race refresh scheduling, snapshot publication or the terminal state.
+                        synchronized(IconPackInstaller) {
+                            cancellation.update { previous ->
+                                if (IconPackInstaller.refreshUnchanged(context, result.installedVersion, result.refresh)) {
+                                    PackageChangeMonitor.installed(context, fingerprint)
+                                    completeRequest(context, target)
+                                    State(phase = Phase.DONE, message = "Your icon pack is up to date", percent = 100)
+                                } else {
+                                    // The pack disappeared or was replaced during comparison. The
+                                    // unacknowledged request will be rebuilt against the new baseline.
+                                    previous
+                                }
+                            }
+                        }
+                    }
+                }
             } catch (_: CancellationException) {
                 // Explicit Stop consumed the queue. Framework interruption leaves it durable
                 // for redelivery, but neither path may publish stale failure/success state.
+                if (stopped()) waitingForScheduler(context)
                 return
             } catch (failure: Exception) {
                 try {

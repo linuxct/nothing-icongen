@@ -9,19 +9,23 @@ Create and install Nothing OS 5.0-style translucent icons on your phone. Making 
 |:---:|:---:|:---:|
 | <a href="screenshots/app-ui-2.png"><img src="screenshots/app-ui-2.png" alt="IconGen app" width="230"></a> | <a href="screenshots/light-theme.png"><img src="screenshots/light-theme.png" alt="Icon pack in light theme" width="230"></a> | <a href="screenshots/dark-theme.png"><img src="screenshots/dark-theme.png" alt="Icon pack in dark theme" width="230"></a> |
 
-## Install IconGen: two supported methods
+## Install IconGen
 
-**You must use either a PC with ADB or InstallerX Revived on the phone with Shizuku.** IconGen targets SDK 22, so Android blocks installation through the normal system installer. Simply downloading `IconGen.apk` and tapping the stock **Install** button will not work.
+**Use IconGen Installer, a PC with ADB, or InstallerX Revived with Shizuku.** Android can install `IconGenInstaller.apk` normally. It blocks `IconGen.apk` because IconGen targets SDK 22.
 
 ### Requirements
 
 - A Nothing phone running **Android 17 (API 37), arm64**.
 - **Nothing Launcher 5.0 or newer**.
-- For **Method 1**, a PC with `adb`. For **Method 2**, InstallerX Revived and Shizuku on the phone, plus Wi-Fi for wireless debugging.
+- For on-phone installation, use trusted Wi-Fi and enable **Developer options → Wireless debugging**.
 
-Download `IconGen.apk` from [Releases](https://github.com/linuxct/nothing-icongen/releases). Each push publishes a signed build.
+Download `IconGenInstaller.apk` for on-phone setup or `IconGen.apk` for either method below from [Releases](https://github.com/linuxct/nothing-icongen/releases/latest).
 
-### Method 1: PC with ADB
+### On the phone with IconGen Installer
+
+Install `IconGenInstaller.apk`, allow notifications and start pairing. In **Wireless debugging → Pair device with pairing code**, leave the dialog open and reply to Installer’s notification with the six digits. Return to Installer, choose the Settings grants and whether to use this pairing for future updates, then tap **Install IconGen**. Once finished, open IconGen, turn off Wireless debugging and remove Installer if you like.
+
+### PC with ADB
 
 Enable USB debugging, connect the phone to your PC, and authorize the PC when Android asks.
 
@@ -31,7 +35,7 @@ Install it with the low-target bypass (the app targets SDK 22):
 adb install -r --bypass-low-target-sdk-block IconGen.apk
 ```
 
-### Method 2: on the phone with InstallerX Revived and Shizuku
+### On the phone with InstallerX Revived and Shizuku
 
 This alternative needs **no PC and no root**, but it still requires privileged installation through Shizuku. Installing InstallerX Revived alone is not enough.
 
@@ -49,11 +53,11 @@ Shizuku's wireless-start service must be started again after a reboot before usi
 
 1. Follow the guided setup. Choose features, allow installation and **Background icon refresh** if asked, then finish the access steps. Revisit **Setup → Run setup again**.
 2. Tap **Create icon pack** (or **Update icon pack**). Approve installation if Android asks.
-3. Open **⋮ → Choose in launcher** and select **IconGen Translucent Icons** once.
+3. Tap **Choose in launcher** and select **IconGen Translucent Icons**. If you reinstalled IconGen and the old pack has a different signing key, **Replace old icon pack** asks Android to remove just that pack before installing the new one.
 
 After updating IconGen, update the pack once. Generated artwork is mapped to launcher activities; package-level system icons keep their original artwork.
 
-The automation switches control app updates, theme changes, and optional notifications. App updates rebuild, install, and apply the pack; if approval is required, its notification opens Android’s installer directly. Theme changes refresh the pack without rebuilding.
+App updates skip installation when the installed pack already has the same launcher entries and day/night icons. Theme changes and **⋮ → Refresh icons** reload the selected pack without rebuilding it. Neither switches away from another pack. Use **⋮ → Build details → Copy diagnostics** to share refresh status.
 
 Automatic pack updates wait 5 seconds for app changes to settle, or 30 seconds during a burst. Manual generation skips the quiet period, but both wait out Android’s silent-install cooldown after a successful pack update. Pending work recovers after restart. New app updates can supersede generation, not an installation already in progress.
 

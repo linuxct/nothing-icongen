@@ -18,7 +18,6 @@ import android.os.UserManager
 import android.os.UserHandle
 import android.util.Log
 import java.io.File
-import java.security.MessageDigest
 import org.json.JSONObject
 
 /** Immediate while resident; persisted identities also detect installs/updates after process death. */
@@ -186,10 +185,10 @@ object PackageChangeMonitor {
     private fun excluded(context: Context, packageName: String) =
         packageName == context.packageName || packageName == PackageChangeReceiver.PACK_PACKAGE
 
-    fun fingerprint(context: Context): String {
-        val bytes = identities(context).toSortedMap().entries.joinToString("\n") { "${it.key}=${it.value}" }
+    internal fun fingerprint(snapshot: Map<String, String>): String {
+        val bytes = snapshot.toSortedMap().entries.joinToString("\n") { "${it.key}=${it.value}" }
             .toByteArray(Charsets.UTF_8)
-        return MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        return AaptResourceCache.digest(bytes)
     }
 
     @Synchronized
@@ -238,13 +237,13 @@ object PackageChangeMonitor {
         prefs.edit().putString(OBSERVED, JSONObject(current).toString()).commit()
         Log.d("PackageChangeMonitor", "Observed ${current.size} packages installOrUpdate=${changed.size} enabled=$enabled")
         if (changed.isNotEmpty() && allowBuild && enabled) {
-            BuildCoordinator.start(context, "package:install-or-update")
+            BuildCoordinator.start(context, "package:install-or-update", changed.keys.mapTo(HashSet()) { it.substringAfter(':') })
         }
         if (allowBuild && enabled) BuildCoordinator.resumePreparation(context)
     }
 
 
-    /** Only the snapshot taken BEFORE the successful build is acknowledged. */
+    /** Acknowledge only the source snapshot used for an install or verified installed match. */
     fun installed(context: Context, fingerprint: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(INSTALLED, fingerprint).commit()
         Log.d("PackageChangeMonitor", "Installed fingerprint=$fingerprint")

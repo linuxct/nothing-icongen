@@ -7,8 +7,9 @@ import java.io.File
 internal object WirelessAdbAccess {
     private const val PREFS = "wireless_adb_access"
 
-    fun hasIdentity(context: Context): Boolean =
-        File(context.noBackupFilesDir, "wireless-adb-identity.p12").isFile
+    fun identityFile(context: Context) = File(context.noBackupFilesDir, "wireless-adb-identity.p12")
+
+    fun hasIdentity(context: Context): Boolean = identityFile(context).isFile
 
     fun lastEndpoint(context: Context): WirelessAdbEndpoint? {
         val preferences = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

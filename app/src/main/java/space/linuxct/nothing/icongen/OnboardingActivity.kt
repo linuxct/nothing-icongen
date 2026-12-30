@@ -107,7 +107,7 @@ class OnboardingActivity : AppCompatActivity() {
             }
             if (previous.notifications != updated.notifications) prefs.edit().remove("notifications_deferred").commit()
         }
-        ui.toggle(choices, "App updates", "Rebuild after apps are installed or updated, then apply the installed pack.", draft.appUpdates, first = true) {
+        ui.toggle(choices, "App updates", "Update the pack when an app’s icons or launcher entries change.", draft.appUpdates, first = true) {
             save { current -> current.copy(appUpdates = it) }
         }
         ui.toggle(choices, "Theme changes", "Refresh selected icons when light or dark mode changes; no rebuild needed.", draft.themeChanges) {
@@ -202,9 +202,9 @@ class OnboardingActivity : AppCompatActivity() {
             true
         } catch (_: PackageManager.NameNotFoundException) { false }
         val firstAction = when {
-            pending -> "Next: use Finish installation or Approve installation in IconGen to finish the existing pack. Then open More options → Choose in launcher."
-            installed -> "Your generated pack is already installed. Next: open More options → Choose in launcher and select IconGen if needed. Use Update icon pack when you want a fresh build."
-            else -> "Next: tap Create icon pack in IconGen, wait for the build and approve Android’s installation. Then open More options → Choose in launcher and select IconGen."
+            pending -> "Next: use Finish installation or Approve installation in IconGen to finish the existing pack. Then tap Choose in launcher."
+            installed -> "Your pack is installed. Tap Choose in launcher if it isn’t selected, or Update icon pack to rebuild it."
+            else -> "Next: tap Create icon pack in IconGen and approve Android’s installation. Then tap Choose in launcher and select IconGen Translucent Icons."
         }
         ui.add(card, ui.text(firstAction, 14f), 16)
         ui.add(root, ui.button("Finish setup", primary = true) { finishSetup() }, 20)
@@ -248,6 +248,7 @@ class OnboardingActivity : AppCompatActivity() {
             return
         }
         BuildCoordinator.setAutoUpdateEnabled(this, draft.appUpdates)
+        ThemeRefreshController.saveEnabled(this, draft.themeChanges)
         NotificationPreferences.setEnabled(this, draft.notifications)
         AppUpdateChecker.setEnabled(this, draft.appReleaseUpdates)
         // Old operation recovery stays available, but its former first-run permission tour is done.

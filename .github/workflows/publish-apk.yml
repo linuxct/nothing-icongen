@@ -27,21 +27,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG_NAME="${{ github.ref_name }}"
-
-          # Parse version code from latest release tag (build-1.0.0.N-...)
-          # If no releases exist, start at 2
-          VERSION_CODE=$(gh release list --limit 50 --json tagName --jq '.[].tagName' 2>/dev/null \
-            | grep '^build-1\.0\.0\.' \
-            | sed 's/^build-1\.0\.0\.//;s/-.*$//' \
-            | sort -n \
-            | tail -n 1 \
-            || echo 1)
-
-          VERSION_CODE=$((VERSION_CODE + 1))
-          EPOCH=$(date +%s)
+          set -eo pipefail
+          if [[ "$GITHUB_REF_NAME" == release/* ]]; then
+            # A release branch always builds that exact version, including on reruns.
+            [[ "$GITHUB_REF_NAME" =~ ^release/1\.0\.0\.([1-9][0-9]*)$ ]]
+            VERSION_CODE="${BASH_REMATCH[1]}"
+          else
+            last=$(gh release list --limit 50 --json tagName --jq \
+              '[.[].tagName | capture("^build-1\\.0\\.0\\.(?<code>[0-9]+)-").code | tonumber] | max // 1')
+            VERSION_CODE=$((last + 1))
+          fi
           VERSION_NAME="1.0.0.${VERSION_CODE}"
-          TAG_NAME="build-${VERSION_NAME}-${VERSION_CODE}.${EPOCH}"
+          TAG_NAME="build-${VERSION_NAME}-${VERSION_CODE}.$(date +%s)"
 
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
@@ -74,54 +71,52 @@ jobs:
           CI_VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: ./gradlew --no-daemon testDebugUnitTest :app:packageRelease
 
-      - name: Sign and verify APK
-        env:
+      - name: Sign and verify IconGen
+        env: &signing
           ICONGEN_KEYSTORE_BASE64: ${{ secrets.ICONGEN_KEYSTORE_BASE64 }}
           ICONGEN_KEYSTORE_PASSWORD: ${{ secrets.ICONGEN_KEYSTORE_PASSWORD }}
           ICONGEN_KEY_PASSWORD: ${{ secrets.ICONGEN_KEY_PASSWORD }}
           ICONGEN_KEY_ALIAS: ${{ vars.ICONGEN_KEY_ALIAS }}
+        run: bash .github/sign-apk.sh app IconGen.apk
+
+      - name: Bundle signed IconGen in Installer
+        env:
+          ICONGEN_APK: ${{ runner.temp }}/IconGen.apk
+          CI_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          CI_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: ./gradlew --no-daemon :installer:packageRelease
+
+      - name: Sign Installer and check its payload
+        env: *signing
         run: |
-          umask 077
-          test -n "$ICONGEN_KEYSTORE_BASE64"
-          test -n "$ICONGEN_KEYSTORE_PASSWORD"
-          test -n "$ICONGEN_KEY_PASSWORD"
-          test -n "$ICONGEN_KEY_ALIAS"
-          keystore="$RUNNER_TEMP/icongen-release.keystore"
-          trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$ICONGEN_KEYSTORE_BASE64" | base64 --decode > "$keystore"
-          signer="$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          "$signer" sign \
-            --ks "$keystore" \
-            --ks-key-alias "$ICONGEN_KEY_ALIAS" \
-            --ks-pass env:ICONGEN_KEYSTORE_PASSWORD \
-            --key-pass env:ICONGEN_KEY_PASSWORD \
-            --out "$RUNNER_TEMP/IconGen.apk" \
-            app/build/outputs/apk/release/app-release-unsigned.apk
-          "$signer" verify --verbose --print-certs "$RUNNER_TEMP/IconGen.apk"
+          bash .github/sign-apk.sh installer IconGenInstaller.apk
+          unzip -p "$RUNNER_TEMP/IconGenInstaller.apk" assets/IconGen.apk | cmp - "$RUNNER_TEMP/IconGen.apk"
 
       - name: Upload commit APK artifact
+        if: ${{ !startsWith(github.ref_name, 'release/') }}
         uses: actions/upload-artifact@v7
         with:
           name: IconGen-${{ github.sha }}
-          path: ${{ runner.temp }}/IconGen.apk
+          path: |
+            ${{ runner.temp }}/IconGen.apk
+            ${{ runner.temp }}/IconGenInstaller.apk
           if-no-files-found: error
           overwrite: true
           retention-days: 30
 
-      - name: Publish commit prerelease
+      - name: Prepare release draft or commit prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          tag="${{ steps.version.outputs.tag_name }}"
-          apk="$RUNNER_TEMP/IconGen.apk"
-          if gh release view "$tag" > /dev/null 2>&1; then
-            gh release upload "$tag" "$apk" --clobber
+          if [[ "$GITHUB_REF_NAME" == release/* ]]; then
+            mode=--draft
           else
-            gh release create "$tag" "$apk" \
-              --target "${{ github.sha }}" \
-              --title "IconGen v${{ steps.version.outputs.version_name }}" \
-              --prerelease \
-              --latest=false \
-              --notes "Signed APK built on ${{ steps.version.outputs.tag_name }}. Source: [${{ github.sha }}](https://github.com/$GH_REPO/commit/${{ github.sha }}). See the [README](https://github.com/$GH_REPO/blob/${{ github.sha }}/README.md) for installation and setup."
+            mode=--prerelease
           fi
+          gh release create "${{ steps.version.outputs.tag_name }}" \
+            "$RUNNER_TEMP/IconGen.apk" "$RUNNER_TEMP/IconGenInstaller.apk" \
+            --target "$GITHUB_SHA" \
+            --title "IconGen v${{ steps.version.outputs.version_name }}" \
+            "$mode" --latest=false \
+            --notes "Use **IconGenInstaller.apk** to install directly on your phone with Wireless debugging. Use **IconGen.apk** for PC ADB or InstallerX Revived. [Installation and setup](https://github.com/$GH_REPO/blob/$GITHUB_SHA/README.md) · [Source](https://github.com/$GH_REPO/commit/$GITHUB_SHA)"

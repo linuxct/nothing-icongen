@@ -117,6 +117,17 @@ class AppUpdateCheckerTest {
         assertEquals("2026-11-05T12:00:00Z", parsed.releasedAt)
     }
 
+    @Test fun installerAssetNeverReplacesTheGeneratorInTheUpdateDialog() {
+        val result = release()
+        val generator = result.getJSONArray("assets").getJSONObject(0)
+        val installer = JSONObject(generator.toString()).put("name", "IconGenInstaller.apk")
+            .put("browser_download_url", generator.getString("browser_download_url").replace("IconGen.apk", "IconGenInstaller.apk"))
+        result.put("assets", JSONArray().put(installer).put(generator))
+        assertEquals(generator.getString("browser_download_url"), AppUpdateChecker.parseRelease(result.toString())?.apk?.url)
+        result.put("assets", JSONArray().put(installer))
+        assertNull(AppUpdateChecker.parseRelease(result.toString()))
+    }
+
     @Test fun parserRejectsDraftPrereleaseMissingApkAndMalformedVersion() {
         assertNull(AppUpdateChecker.parseRelease(release().put("draft", true).toString()))
         assertNull(AppUpdateChecker.parseRelease(release().put("prerelease", true).toString()))
